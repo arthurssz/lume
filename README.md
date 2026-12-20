@@ -1,4 +1,6 @@
-# Lume — agente de atendimento demo para barbearia
+# Lume
+
+Demo: https://lume-souza.pages.dev/ — agente de atendimento demo para barbearia
 
 > **Status honesto:** Etapa 1 construída **localmente**, ainda **não publicada** e ainda
 > **não testada/aceita no Android pelo dono do projeto**. Código pronto ≠ publicado ≠ testado ≠ aceito.
