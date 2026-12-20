@@ -114,3 +114,23 @@ test('migração reconstrói data/telefone do agendamento e não duplica resumo'
   assert.equal(parseLegacyWhen('amanhã às 14:00', '2026-12-20T12:00:00.000Z')?.slice(0, 10), '2026-12-21');
   assert.equal(parseLegacyWhen('quando der', '2026-12-20T12:00:00.000Z'), undefined);
 });
+
+test('conversa órfã aguardando humano ganha transferência pendente ao carregar', () => {
+  const orphan = structuredClone(legacyV1) as typeof legacyV1;
+  orphan.actions = [];
+  orphan.conversations[0].messages = [
+    { id: 'm1', role: 'cliente', text: 'Vocês fazem coloração?', at: '2026-12-20T12:00:00.000Z' },
+    { id: 'm2', role: 'lume', text: 'Corte custa R$45,00.', at: '2026-12-20T12:01:00.000Z' },
+  ] as never;
+  const parsed = parseState(JSON.stringify(orphan));
+  assert.ok(parsed);
+  const transfers = parsed.actions.filter((a) => a.kind === 'transferencia' && a.status === 'pendente');
+  assert.equal(transfers.length, 1);
+  assert.equal(transfers[0].conversationId, 'c1');
+  assert.equal(transfers[0].originalMessage, 'Vocês fazem coloração?');
+  assert.match(transfers[0].summary, /reconciliada/);
+  assert.ok(parsed.audit.some((e) => e.type === 'reconciliacao_fila_humana'));
+  assert.equal(parsed.conversations[0].messages[1].text, 'Corte custa R$ 45,00.');
+  const reparsed = parseState(JSON.stringify(parsed));
+  assert.equal(reparsed?.actions.filter((a) => a.kind === 'transferencia' && a.status === 'pendente').length, 1);
+});

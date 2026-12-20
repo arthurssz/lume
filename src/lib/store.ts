@@ -1,5 +1,5 @@
 import { extractContact } from './engine.ts';
-import { DEMO_KB, defaultHours, validateKnowledgeBase } from './knowledge.ts';
+import { DEMO_KB, defaultHours, normalizeBRLText, validateKnowledgeBase } from './knowledge.ts';
 import { addMinutes, formatDateTime } from './schedule.ts';
 import type { Appointment, AuditEvent, Conversation, KnowledgeBase, LumeState, PendingAction } from './types.ts';
 
@@ -116,7 +116,7 @@ function sanitizeConversations(raw: unknown): Conversation[] | null {
     const messages = c.messages.filter(isRecord).filter((m) => typeof m.text === 'string').map((m) => ({
       id: str(m.id, uid()),
       role: (['cliente', 'lume', 'humano', 'sistema'].includes(str(m.role)) ? m.role : 'sistema') as Conversation['messages'][number]['role'],
-      text: str(m.text), at: str(m.at, now()),
+      text: normalizeBRLText(str(m.text)), at: str(m.at, now()),
       intent: typeof m.intent === 'string' ? m.intent as Conversation['messages'][number]['intent'] : undefined,
       confidence: typeof m.confidence === 'number' ? m.confidence : undefined,
       source: typeof m.source === 'string' ? m.source : undefined,
@@ -177,7 +177,7 @@ export function parseLegacyWhen(label: string | undefined, createdAt: string): s
 }
 
 function normalizeAuditSummary(summary: string): string {
-  return summary
+  return normalizeBRLText(summary)
     .replace(/^Agendamento aprovada:/, 'Agendamento aprovado:')
     .replace(/^Agendamento recusada:/, 'Agendamento recusado:')
     .replace(/^Cancelamento aprovada:/, 'Cancelamento aprovado:')
@@ -192,9 +192,9 @@ function sanitizeActions(raw: unknown, conversations: Conversation[], kb: Knowle
     const conv = conversations.find((c) => c.id === a.conversationId);
     const kind = (['agendamento', 'cancelamento', 'remarcacao', 'transferencia'].includes(str(a.kind)) ? a.kind : 'transferencia') as PendingAction['kind'];
     const createdAt = str(a.createdAt, now());
-    const summary = str(a.summary, 'Ação migrada');
+    const summary = normalizeBRLText(str(a.summary, 'Ação migrada'));
     const lastCustomer = [...(conv?.messages ?? [])].reverse().find((m) => m.role === 'cliente')?.text;
-    let originalMessage = str(a.originalMessage);
+    let originalMessage = normalizeBRLText(str(a.originalMessage));
     // Cartão antigo repetia resumo = mensagem; usa a fala real ou omite.
     if (!originalMessage || originalMessage === summary) {
       originalMessage = lastCustomer && lastCustomer !== summary ? lastCustomer : '';
@@ -269,6 +269,24 @@ export function parseState(raw: string | null): LumeState | null {
       : [];
     if (data.version === 1) {
       audit.unshift(auditEvent('sistema', 'migracao_v1_v2', 'Dados da Etapa 1 migrados para a Etapa 2 sem perda de conversas.'));
+    }
+    // Reconcilia a fila humana: conversa aguardando sem transferência pendente
+    // (órfã de legado/divergência) ganha ação exposta em Pendências.
+    const pendingTransferConversations = new Set(actions
+      .filter((a) => a.kind === 'transferencia' && a.status === 'pendente')
+      .map((a) => a.conversationId));
+    for (const conv of conversations) {
+      if (conv.status !== 'aguardando_humano' || pendingTransferConversations.has(conv.id)) continue;
+      const lastCustomer = [...conv.messages].reverse().find((m) => m.role === 'cliente');
+      actions.push({
+        id: uid(), conversationId: conv.id, kind: 'transferencia', status: 'pendente', priority: 'alta',
+        summary: 'Conversa aguardando humano sem ação pendente (reconciliada automaticamente).',
+        originalMessage: lastCustomer?.text ?? '',
+        customerName: conv.customerName, customerPhone: conv.customerPhone,
+        createdAt: conv.updatedAt,
+      });
+      audit.splice(data.version === 1 ? 1 : 0, 0, auditEvent('sistema', 'reconciliacao_fila_humana',
+        'Conversa aguardando humano ganhou ação de transferência pendente.', conv.id));
     }
     const activeConversationId = conversations.some((c) => c.id === data.activeConversationId)
       ? str(data.activeConversationId) : conversations[0].id;

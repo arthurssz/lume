@@ -42,15 +42,20 @@ métricas e auditoria; metadados técnicos ficam só no painel, não para o clie
   respostas rápidas, políticas, indicador de alterações não salvas e salvamento
   explícito.
 - **Busca e filtros** de conversas (texto, status, intenção), **métricas**
-  locais (confiança média, transferências, intenções, aprovações) e
-  **auditoria** de respostas, decisões e edições.
+  locais (confiança média, transferências, intenções, aprovações, valor
+  agendado) e **auditoria** de respostas, decisões e edições. Preço é sempre
+  `R$ 45,00` (com espaço) no chat, na base e nas métricas; textos antigos sem
+  espaço são normalizados ao carregar. A fila humana é reconciliada: conversa
+  aguardando sem ação pendente ganha transferência exposta em Pendências, e a
+  métrica separa conversas aguardando de ações pendentes.
 - **Migração segura v1 → v2**: conversas, ações, agendamentos e edições da
   Etapa 1 são preservados; estado corrompido é rejeitado e volta à demo.
   Rótulos antigos ("sábado às 10:00") viram data concreta quando dá para
   reconstruir; sem data/telefone recuperável, o painel mostra isso
   explicitamente ("data/telefone não informado") em vez de esconder.
 - **Acessibilidade**: alvos ≥ 44px, rótulos, um único `aria-live` para avisos
-  (toast em fluxo, expira sozinho), foco visível, autor/horário para leitor
+  (toast em fluxo, expira sozinho e não cobre rótulos), barra de salvar com
+  padding/scroll-margin para não cobrir campos, foco visível, autor/horário para leitor
   de tela e `prefers-reduced-motion`. Header/contato não truncam no mobile;
   horários livres mostram manhã, tarde e noite (todos expansíveis).
 - **PWA** instalável (manifest + service worker `lume-v2`) e persistência

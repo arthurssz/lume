@@ -29,3 +29,24 @@ test('saudação de nova conversa não lista serviços (não cresce com a base)'
   assert.ok(greeting);
   assert.doesNotMatch(greeting, /services\.map/);
 });
+
+test('toast em fluxo não oculta rótulo: static, texto quebra e fechar não encolhe', () => {
+  assert.match(css, /\.notice\{position:static/);
+  assert.match(css, /\.notice span\{min-width:0;overflow-wrap:anywhere\}/);
+  assert.match(css, /\.notice button\{flex:none/);
+  assert.doesNotMatch(css, /\.notice\{[^}]*z-index/);
+});
+
+test('barra salvar não cobre conteúdo: padding e scroll-margin reservados', () => {
+  assert.match(app, /panel-card kb-editor/);
+  assert.match(css, /\.kb-editor\{padding-bottom:calc\(118px/);
+  assert.match(css, /\.kb-editor label,[^}]*scroll-margin-bottom:calc\(132px/);
+  assert.match(css, /\.panel\{[^}]*scroll-padding-bottom:calc\(132px/);
+});
+
+test('preço com espaço e fila humana explicada na UI', () => {
+  assert.match(app, /formatBRL\(metrics\.confirmedValueBRL\)/);
+  assert.match(app, /valor agendado/);
+  assert.match(app, /waitingConversations.*conversa\(s\).*pendingTransfers.*ação\(ões\)/s);
+  assert.match(app, /Fila humana reconciliada/);
+});

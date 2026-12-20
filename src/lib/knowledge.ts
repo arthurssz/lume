@@ -42,10 +42,15 @@ export const DEMO_KB: KnowledgeBase = {
 };
 
 export function formatBRL(value: number): string {
-  // Sem espaço após R$: evita quebra feia em telas estreitas ("R$" / "45,00").
+  // Padrão único em chat, base e métricas: sempre "R$ 45,00" (com espaço).
   const [reais, centavos] = Math.abs(value).toFixed(2).split('.');
   const grouped = reais.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
-  return `${value < 0 ? '-' : ''}R$${grouped},${centavos}`;
+  return `${value < 0 ? '-' : ''}R$ ${grouped},${centavos}`;
+}
+
+/** Normaliza preços antigos gravados sem espaço ("R$45,00" -> "R$ 45,00"). */
+export function normalizeBRLText(text: string): string {
+  return text.replace(/R\$(?=\d)/g, 'R$ ');
 }
 
 /** Aceita "45", "45,90", "R$ 1.234,56". Retorna null se inválido. */

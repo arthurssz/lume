@@ -461,7 +461,8 @@ export default function App() {
 
           <section className="kpis" aria-label="Indicadores rápidos">
             <div><strong>{metrics.pending}</strong><span>pendências</span></div>
-            <div><strong>{metrics.waitingHuman}</strong><span>aguardando humano</span></div>
+            <div><strong>{metrics.waitingHuman}</strong><span>aguardando humano</span>
+              <small>{metrics.waitingConversations} conversa(s) · {metrics.pendingTransfers} ação(ões)</small></div>
             <div><strong>{metrics.confirmedAppointments}</strong><span>agendados</span></div>
             <div><strong>{Math.round(metrics.avgConfidence * 100)}%</strong><span>confiança média</span></div>
           </section>
@@ -585,7 +586,13 @@ export default function App() {
               <div><strong>{metrics.approvedActions}/{metrics.approvedActions + metrics.rejectedActions}</strong><span>ações aprovadas</span></div>
               <div><strong>{metrics.cancelledAppointments}</strong><span>cancelamentos</span></div>
               <div><strong>{metrics.handoffs}</strong><span>transferências</span></div>
+              <div><strong>{formatBRL(metrics.confirmedValueBRL)}</strong><span>valor agendado</span></div>
             </div>
+            <p className="meta">Fila humana reconciliada: {metrics.waitingHuman} no total = {metrics.waitingConversations} conversa(s) aguardando
+              e {metrics.pendingTransfers} ação(ões) de transferência pendente(s)
+              {metrics.orphanWaitingConversations > 0
+                ? `; ${metrics.orphanWaitingConversations} conversa(s) sem ação correspondente são reconciliadas ao carregar.`
+                : '; sem conversa órfã.'}</p>
             <h3>Intenções</h3>
             {metrics.intentCounts.length === 0 && <p className="empty">Sem respostas ainda.</p>}
             {metrics.intentCounts.map(({ intent, count }) => (
@@ -644,7 +651,7 @@ function KbEditor({ kb, onSave }: { kb: KnowledgeBase; onSave: (kb: KnowledgeBas
   }
 
   return (
-    <section aria-labelledby="base-h" className="panel-card">
+    <section aria-labelledby="base-h" className="panel-card kb-editor">
       <div className="section-head"><h2 id="base-h">Base de conhecimento</h2>
         <span className={`save-state ${dirty ? 'dirty' : ''}`}>{dirty ? 'Alterações não salvas' : savedAt ? `Salvo às ${savedAt}` : 'Salvo'}</span></div>
       <p className="meta">O Lume só afirma o que estiver aqui. Valide e salve para aplicar no chat.</p>

@@ -78,10 +78,11 @@ test('pedido de humano e desconhecido pausam com transferência alta', () => {
   const r = respond('Vocês vendem bicicleta?', DEMO_KB, ctx);
   assert.equal(r.handoff, true); assert.match(r.reply, /pausado/);
 });
-test('preço BRL sem espaço após R$ (não quebra no mobile)', () => {
-  assert.equal(formatBRL(45), 'R$45,00');
-  assert.equal(formatBRL(1234.56), 'R$1.234,56');
-  assert.doesNotMatch(respond('Quanto custa o corte?', DEMO_KB, ctx).reply, /R\$\s/);
+test('preço BRL sempre com espaço após R$ em chat/base/métricas', () => {
+  assert.equal(formatBRL(45), 'R$ 45,00');
+  assert.equal(formatBRL(1234.56), 'R$ 1.234,56');
+  assert.match(respond('Quanto custa o corte?', DEMO_KB, ctx).reply, /R\$ 45,00/);
+  assert.doesNotMatch(respond('Quais os preços?', DEMO_KB, ctx).reply, /R\$\d/);
 });
 test('preço BRL e validação da base', () => {
   assert.equal(parseBRL('R$ 1.234,56'), 1234.56);
@@ -118,7 +119,22 @@ test('métricas: fila humana consistente e assumir não conta como aprovação',
     ],
   };
   const m = computeMetrics(base);
-  assert.equal(m.waitingHuman, 2); // pendente mesmo com status divergente + aguardando sem ação
+  assert.equal(m.waitingHuman, 2); // união reconciliada conversas + ações
+  assert.equal(m.waitingConversations, 1);
+  assert.equal(m.pendingTransfers, 1);
+  assert.equal(m.orphanWaitingConversations, 1); // c2 aguardando sem ação pendente
   assert.equal(m.approvedActions, 1); // só agendamento; transferência assumida fora
   assert.equal(m.rejectedActions, 0);
+});
+
+test('métricas: valor agendado usa preço atual do serviço', () => {
+  const m = computeMetrics({
+    version: 2, kb: DEMO_KB, activeConversationId: 'c1', conversations: [], actions: [], audit: [],
+    appointments: [
+      { id: 'a1', conversationId: 'c1', serviceId: 'corte', serviceName: 'Corte', whenLabel: '', status: 'confirmado', createdAt: '', updatedAt: '' },
+      { id: 'a2', conversationId: 'c1', serviceId: 'barba', serviceName: 'Barba', whenLabel: '', status: 'cancelado', createdAt: '', updatedAt: '' },
+    ],
+  });
+  assert.equal(m.confirmedValueBRL, 45);
+  assert.equal(formatBRL(m.confirmedValueBRL), 'R$ 45,00');
 });
