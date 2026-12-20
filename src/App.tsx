@@ -1,374 +1,582 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { respond } from './lib/engine.ts';
-import { formatBRL } from './lib/knowledge.ts';
-import { clearState, exportState, loadState, saveState, seedState, uid } from './lib/store.ts';
-import type { LumeState, Message, PendingAction } from './lib/types.ts';
+import { formatBRL, parseBRL, validateKnowledgeBase } from './lib/knowledge.ts';
+import { computeMetrics } from './lib/metrics.ts';
+import { checkSlot, formatDateTime, slotsForDay } from './lib/schedule.ts';
+import { auditEvent, clearState, exportState, loadState, saveState, seedState, uid } from './lib/store.ts';
+import type { Appointment, Conversation, KnowledgeBase, LumeState, Message, PendingAction } from './lib/types.ts';
 
 type View = 'cliente' | 'negocio';
-
 const SUGGESTIONS = [
-  'Quanto custa o corte?',
-  'Que horas abre no sábado?',
-  'Onde fica?',
-  'Aceita Pix?',
-  'Quero agendar corte amanhã às 14h',
+  'Quanto custa o corte?', 'Tem horário livre amanhã?', 'Que horas abre no sábado?',
+  'Onde fica?', 'Tem estacionamento?', 'Quero agendar corte amanhã às 14h',
   'Quero falar com um atendente',
 ];
-
 const STATUS_LABEL: Record<string, string> = {
-  com_lume: 'Com o Lume',
-  aguardando_humano: 'Aguardando humano',
-  com_humano: 'Com humano',
-  pendente: 'Pendente',
-  aprovada: 'Aprovada',
-  recusada: 'Recusada',
+  com_lume: 'Lume atendendo', aguardando_humano: 'Aguardando humano', com_humano: 'Equipe atendendo',
 };
-
 const INTENT_LABEL: Record<string, string> = {
   saudacao: 'Saudação', precos: 'Preços', horarios: 'Horários', agendamento: 'Agendamento',
-  cancelamento: 'Cancelamento', localizacao: 'Localização', pagamento: 'Pagamento',
-  humano: 'Humano', desconhecido: 'Desconhecido',
+  cancelamento: 'Cancelamento', remarcacao: 'Remarcação', localizacao: 'Localização',
+  pagamento: 'Pagamento', faq: 'FAQ', contato: 'Contato', humano: 'Humano', desconhecido: 'Desconhecido',
 };
+const KIND_LABEL: Record<string, string> = {
+  agendamento: 'Agendamento', cancelamento: 'Cancelamento', remarcacao: 'Remarcação', transferencia: 'Transferência humana',
+};
+const PRIORITY_ORDER = { alta: 0, media: 1, baixa: 2 } as const;
+const timeOf = (iso: string) => new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+const dateTimeOf = (iso: string) => new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+function waitLabel(iso: string): string {
+  const min = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60000));
+  if (min < 1) return 'agora';
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `há ${h}h` : `há ${Math.floor(h / 24)}d`;
+}
+const toLocalInput = (iso?: string) => {
+  if (!iso) return '';
+  const d = new Date(iso); const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const contactLabel = (c?: Conversation, a?: PendingAction) =>
+  [a?.customerName ?? c?.customerName, a?.customerPhone ?? c?.customerPhone].filter(Boolean).join(' · ')
+  || c?.customerLabel || 'Cliente';
 
 export default function App() {
   const [state, setState] = useState<LumeState>(() => loadState(localStorage));
   const [view, setView] = useState<View>('cliente');
   const [draft, setDraft] = useState('');
+  const [humanDraft, setHumanDraft] = useState('');
   const [notice, setNotice] = useState('');
-  const chatEndRef = useRef<HTMLDivElement>(null);
+  const [typing, setTyping] = useState(false);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('todas');
+  const [intentFilter, setIntentFilter] = useState('todas');
+  const [reschedule, setReschedule] = useState<Record<string, string>>({});
+  const [kbEpoch, setKbEpoch] = useState(0);
+  const chatRef = useRef<HTMLDivElement>(null);
+  const humanRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => { saveState(localStorage, state); }, [state]);
-  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [state.conversations, view]);
-
   const active = state.conversations.find((c) => c.id === state.activeConversationId) ?? state.conversations[0];
-  const pending = state.actions.filter((a) => a.status === 'pendente');
-  const lastAgentMsg = useMemo(
-    () => [...active.messages].reverse().find((m) => m.role === 'lume'),
-    [active.messages],
-  );
+  const pending = useMemo(() => state.actions.filter((a) => a.status === 'pendente')
+    .sort((a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] || a.createdAt.localeCompare(b.createdAt)), [state.actions]);
+  const metrics = useMemo(() => computeMetrics(state), [state]);
+  const paused = active.status !== 'com_lume';
 
-  function pushMessages(convId: string, msgs: Message[], patch?: Partial<LumeState>) {
-    setState((prev) => ({
-      ...prev,
-      ...patch,
-      conversations: prev.conversations.map((c) =>
-        c.id === convId ? { ...c, messages: [...c.messages, ...msgs], updatedAt: new Date().toISOString() } : c,
-      ),
-    }));
+  useEffect(() => {
+    const el = chatRef.current;
+    if (el && view === 'cliente') el.scrollTop = el.scrollHeight;
+  }, [active.messages.length, typing, view]);
+
+  function appendAudit(prev: LumeState, events: ReturnType<typeof auditEvent>[]): LumeState['audit'] {
+    return [...events, ...prev.audit].slice(0, 300);
   }
 
   function send(text: string) {
     const clean = text.trim();
-    if (!clean) return;
-    setDraft('');
+    if (!clean || typing) return;
+    setDraft(''); setSuggestionsOpen(false);
     const at = new Date().toISOString();
+    const conv = active;
     const customerMsg: Message = { id: uid(), role: 'cliente', text: clean, at };
 
-    if (active.status === 'com_humano') {
-      pushMessages(active.id, [
-        customerMsg,
-        { id: uid(), role: 'sistema', at, text: 'Conversa com humano: o Lume não responde automaticamente. Devolva ao Lume no painel para retomar o automático.' },
-      ]);
+    if (conv.status !== 'com_lume') {
+      setState((prev) => ({
+        ...prev,
+        audit: appendAudit(prev, [auditEvent('cliente', 'mensagem_para_humano', `Mensagem recebida com agente pausado: “${clean.slice(0, 80)}”`, conv.id)]),
+        conversations: prev.conversations.map((c) => c.id === conv.id
+          ? { ...c, messages: [...c.messages, customerMsg], updatedAt: at } : c),
+      }));
+      setNotice('Mensagem enviada para a equipe. O Lume está pausado nesta conversa.');
       return;
     }
 
-    const result = respond(clean, state.kb);
-    const reply: Message = {
-      id: uid(), role: 'lume', text: result.reply, at,
-      intent: result.intent, confidence: result.confidence, source: result.source,
-    };
-    const newActions: PendingAction[] = result.pendingAction
-      ? [{
-          id: uid(), conversationId: active.id, kind: result.pendingAction.kind, status: 'pendente',
-          summary: result.pendingAction.summary, serviceId: result.pendingAction.serviceId,
-          whenLabel: result.pendingAction.whenLabel, createdAt: at,
-        }]
-      : [];
-
+    const result = respond(clean, state.kb, {
+      appointments: state.appointments, conversationId: conv.id,
+      customerName: conv.customerName, customerPhone: conv.customerPhone,
+    });
     setState((prev) => ({
       ...prev,
-      actions: [...newActions, ...prev.actions],
-      conversations: prev.conversations.map((c) =>
-        c.id === active.id
-          ? {
-              ...c,
-              status: result.handoff ? 'aguardando_humano' : c.status,
-              messages: [...c.messages, customerMsg, reply],
-              updatedAt: at,
-            }
-          : c,
-      ),
+      conversations: prev.conversations.map((c) => c.id === conv.id
+        ? { ...c, messages: [...c.messages, customerMsg], updatedAt: at } : c),
     }));
+    setTyping(true);
+    window.setTimeout(() => {
+      const replyAt = new Date().toISOString();
+      const reply: Message = {
+        id: uid(), role: 'lume', text: result.reply, at: replyAt,
+        intent: result.intent, confidence: result.confidence, source: result.source,
+      };
+      const name = result.contactPatch?.customerName ?? conv.customerName;
+      const phone = result.contactPatch?.customerPhone ?? conv.customerPhone;
+      const action: PendingAction | undefined = result.pendingAction ? {
+        id: uid(), conversationId: conv.id, kind: result.pendingAction.kind, status: 'pendente',
+        priority: result.pendingAction.priority, summary: result.pendingAction.summary,
+        originalMessage: clean, serviceId: result.pendingAction.serviceId,
+        appointmentId: result.pendingAction.appointmentId, startsAt: result.pendingAction.startsAt,
+        whenLabel: result.pendingAction.whenLabel, customerName: name, customerPhone: phone,
+        createdAt: replyAt,
+      } : undefined;
+      setState((prev) => ({
+        ...prev,
+        actions: [
+          ...(action ? [action] : []),
+          ...prev.actions.map((a) => a.conversationId === conv.id && a.status === 'pendente'
+            ? { ...a, customerName: name ?? a.customerName, customerPhone: phone ?? a.customerPhone } : a),
+        ],
+        audit: appendAudit(prev, [
+          auditEvent('lume', `resposta_${result.intent}`, `Lume respondeu (${INTENT_LABEL[result.intent]}, ${Math.round(result.confidence * 100)}%): ${result.source}`, conv.id),
+          ...(action ? [auditEvent('lume', 'acao_criada', `${KIND_LABEL[action.kind]} pendente: ${action.summary}`, conv.id)] : []),
+        ]),
+        conversations: prev.conversations.map((c) => c.id === conv.id ? {
+          ...c,
+          customerName: name, customerPhone: phone,
+          customerLabel: name ?? c.customerLabel,
+          status: result.handoff ? 'aguardando_humano' : c.status,
+          messages: [...c.messages, reply], updatedAt: replyAt,
+        } : c),
+      }));
+      setTyping(false);
+    }, 650);
   }
 
   function decide(action: PendingAction, approve: boolean) {
     const at = new Date().toISOString();
-    let systemText = '';
+    const conv = state.conversations.find((c) => c.id === action.conversationId);
     let appointments = state.appointments;
-    let conversations = state.conversations;
+    let status: Conversation['status'] | undefined;
+    let systemText = '';
 
-    if (action.kind === 'agendamento' && approve) {
+    if (approve && (action.kind === 'agendamento' || action.kind === 'remarcacao')) {
       const service = state.kb.services.find((s) => s.id === action.serviceId);
-      appointments = [{
-        id: uid(), conversationId: action.conversationId,
-        serviceName: service?.name ?? action.summary, whenLabel: action.whenLabel ?? '', createdAt: at,
-      }, ...appointments];
-      systemText = `✅ Agendamento aprovado pela equipe: ${action.summary}. Agora sim, está confirmado.`;
-    } else if (action.kind === 'agendamento') {
-      systemText = `A equipe não conseguiu confirmar: ${action.summary}. Quer tentar outro dia/horário?`;
+      if (!service || !action.startsAt) { setNotice('Ação sem serviço/horário válido. Recuse e peça nova solicitação.'); return; }
+      const startsAt = new Date(action.startsAt);
+      const check = checkSlot(state.kb, service, startsAt, appointments, new Date(), action.appointmentId);
+      if (!check.ok || !check.endsAt) {
+        setNotice(`Não aprovei: ${check.reason}. A ação continua pendente para remarcar/recusar.`);
+        return;
+      }
+      if (action.kind === 'agendamento') {
+        appointments = [{
+          id: uid(), conversationId: action.conversationId, serviceId: service.id, serviceName: service.name,
+          startsAt: startsAt.toISOString(), endsAt: check.endsAt.toISOString(),
+          whenLabel: formatDateTime(startsAt), status: 'confirmado',
+          customerName: action.customerName ?? conv?.customerName,
+          customerPhone: action.customerPhone ?? conv?.customerPhone,
+          createdAt: at, updatedAt: at,
+        }, ...appointments];
+        systemText = `Agendamento confirmado pela equipe: ${service.name}, ${formatDateTime(startsAt)}. Te esperamos!`;
+      } else {
+        appointments = appointments.map((a) => a.id === action.appointmentId
+          ? { ...a, startsAt: startsAt.toISOString(), endsAt: check.endsAt!.toISOString(), whenLabel: formatDateTime(startsAt), status: 'confirmado' as const, updatedAt: at } : a);
+        systemText = `Remarcação confirmada pela equipe: ${service.name}, ${formatDateTime(startsAt)}.`;
+      }
     } else if (action.kind === 'cancelamento') {
-      systemText = approve
-        ? `✅ Cancelamento confirmado pela equipe: ${action.summary}.`
-        : `A equipe não confirmou o cancelamento: ${action.summary}. Uma pessoa pode ajudar por aqui.`;
+      if (approve) {
+        appointments = appointments.map((a) => a.id === action.appointmentId
+          ? { ...a, status: 'cancelado' as const, updatedAt: at } : a);
+        systemText = `Cancelamento confirmado pela equipe: ${action.summary.replace(/^Cancelar:\s*/, '')}.`;
+      } else systemText = 'A equipe não confirmou o cancelamento. Uma pessoa pode ajudar por aqui.';
+    } else if (action.kind === 'transferencia') {
+      status = approve ? 'com_humano' : 'com_lume';
+      systemText = approve ? 'Uma pessoa da equipe assumiu esta conversa.' : 'A equipe devolveu a conversa ao Lume.';
     } else {
-      systemText = approve
-        ? '👋 Uma pessoa da equipe assumiu esta conversa.'
-        : 'A transferência foi recusada e o Lume continua atendendo.';
-      conversations = conversations.map((c) =>
-        c.id === action.conversationId ? { ...c, status: approve ? 'com_humano' : 'com_lume' } : c,
-      );
+      systemText = `A equipe não conseguiu confirmar: ${action.summary}. Quer tentar outro dia ou horário?`;
     }
 
     setState((prev) => ({
-      ...prev,
-      appointments,
-      actions: prev.actions.map((a) =>
-        a.id === action.id ? { ...a, status: approve ? 'aprovada' : 'recusada', decidedAt: at } : a,
-      ),
-      conversations: conversations.map((c) =>
-        c.id === action.conversationId
-          ? { ...c, messages: [...c.messages, { id: uid(), role: 'sistema' as const, text: systemText, at }], updatedAt: at }
-          : c,
-      ),
+      ...prev, appointments,
+      actions: prev.actions.map((a) => a.id === action.id
+        ? { ...a, status: approve ? 'aprovada' : 'recusada', decidedAt: at } : a),
+      audit: appendAudit(prev, [auditEvent('equipe', approve ? 'acao_aprovada' : 'acao_recusada',
+        `${KIND_LABEL[action.kind]} ${approve ? 'aprovada' : 'recusada'}: ${action.summary}`, action.conversationId)]),
+      conversations: prev.conversations.map((c) => c.id === action.conversationId ? {
+        ...c, status: status ?? c.status, updatedAt: at,
+        messages: [...c.messages, { id: uid(), role: 'sistema' as const, text: systemText, at }],
+      } : c),
     }));
-    setNotice(approve ? 'Ação aprovada.' : 'Ação recusada.');
+    setNotice(approve ? 'Ação aprovada e cliente avisado.' : 'Ação recusada e cliente avisado.');
+    if (approve && action.kind === 'transferencia') {
+      setState((prev) => ({ ...prev, activeConversationId: action.conversationId }));
+      window.setTimeout(() => humanRef.current?.focus(), 50);
+    }
   }
 
-  function setConversationStatus(convId: string, status: 'com_humano' | 'com_lume') {
+  function setStatus(convId: string, status: Conversation['status'], announce = true) {
+    const at = new Date().toISOString();
+    const text = status === 'com_humano' ? 'Uma pessoa da equipe assumiu esta conversa.'
+      : status === 'com_lume' ? 'A conversa voltou para o Lume.' : '';
     setState((prev) => ({
       ...prev,
-      conversations: prev.conversations.map((c) => (c.id === convId ? { ...c, status } : c)),
+      audit: appendAudit(prev, [auditEvent('equipe', 'status_conversa', `Conversa marcada como ${STATUS_LABEL[status]}.`, convId)]),
+      conversations: prev.conversations.map((c) => c.id === convId ? {
+        ...c, status, updatedAt: at,
+        messages: announce && text ? [...c.messages, { id: uid(), role: 'sistema' as const, text, at }] : c.messages,
+      } : c),
     }));
+  }
+
+  function sendHuman() {
+    const clean = humanDraft.trim();
+    if (!clean) return;
+    const at = new Date().toISOString(); const conv = active;
+    setHumanDraft('');
+    setState((prev) => ({
+      ...prev,
+      actions: prev.actions.map((a) => a.conversationId === conv.id && a.kind === 'transferencia' && a.status === 'pendente'
+        ? { ...a, status: 'aprovada' as const, decidedAt: at } : a),
+      audit: appendAudit(prev, [auditEvent('equipe', 'resposta_humana', `Equipe respondeu: “${clean.slice(0, 80)}”`, conv.id)]),
+      conversations: prev.conversations.map((c) => c.id === conv.id ? {
+        ...c, status: 'com_humano', updatedAt: at,
+        messages: [...c.messages, { id: uid(), role: 'humano' as const, text: clean, at }],
+      } : c),
+    }));
+    setNotice('Resposta da equipe enviada. Lume pausado nesta conversa.');
   }
 
   function newConversation() {
-    const at = new Date().toISOString();
-    const id = uid();
+    const at = new Date().toISOString(); const id = uid();
     setState((prev) => ({
-      ...prev,
-      activeConversationId: id,
+      ...prev, activeConversationId: id,
+      audit: appendAudit(prev, [auditEvent('sistema', 'conversa_criada', 'Nova conversa demo criada.', id)]),
       conversations: [{
-        id, customerLabel: `Cliente demo ${prev.conversations.length + 1}`, status: 'com_lume', updatedAt: at,
-        messages: [{ id: uid(), role: 'lume', at, text: 'Olá! Sou o Lume (demo). Como posso ajudar?', intent: 'saudacao', confidence: 0.95, source: 'Base: apresentação do negócio' }],
+        id, customerLabel: `Cliente ${prev.conversations.length + 1}`, status: 'com_lume',
+        createdAt: at, updatedAt: at,
+        messages: [{
+          id: uid(), role: 'lume', at, intent: 'saudacao', confidence: .95,
+          source: 'Base: apresentação do negócio',
+          text: `Olá! Sou o Lume, atendimento da ${prev.kb.businessName}. ${prev.kb.services.map((s) => `${s.name} ${formatBRL(s.priceBRL)}`).join(' · ')}. Como posso ajudar?`,
+        }],
       }, ...prev.conversations],
     }));
-    setView('cliente');
+    setView('cliente'); setSuggestionsOpen(true);
   }
 
-  function updateKb(patch: Partial<LumeState['kb']>) {
-    setState((prev) => ({ ...prev, kb: { ...prev.kb, ...patch } }));
+  function panelCancel(appt: Appointment) {
+    if (!window.confirm(`Cancelar ${appt.serviceName} (${appt.whenLabel})?`)) return;
+    const at = new Date().toISOString();
+    setState((prev) => ({
+      ...prev,
+      appointments: prev.appointments.map((a) => a.id === appt.id ? { ...a, status: 'cancelado' as const, updatedAt: at } : a),
+      audit: appendAudit(prev, [auditEvent('equipe', 'agendamento_cancelado', `Cancelado pela equipe: ${appt.serviceName} ${appt.whenLabel}`, appt.conversationId)]),
+      conversations: prev.conversations.map((c) => c.id === appt.conversationId ? {
+        ...c, updatedAt: at,
+        messages: [...c.messages, { id: uid(), role: 'sistema' as const, at, text: `A equipe cancelou: ${appt.serviceName}, ${appt.whenLabel}. Quer remarcar?` }],
+      } : c),
+    }));
+    setNotice('Agendamento cancelado e cliente avisado.');
+  }
+
+  function panelReschedule(appt: Appointment) {
+    const raw = reschedule[appt.id];
+    const service = state.kb.services.find((s) => s.id === appt.serviceId)
+      ?? state.kb.services.find((s) => s.name === appt.serviceName);
+    if (!raw || !service) { setNotice('Escolha a nova data/hora para remarcar.'); return; }
+    const startsAt = new Date(raw);
+    const check = checkSlot(state.kb, service, startsAt, state.appointments, new Date(), appt.id);
+    if (!check.ok || !check.endsAt) { setNotice(`Não remarquei: ${check.reason}.`); return; }
+    const at = new Date().toISOString();
+    setState((prev) => ({
+      ...prev,
+      appointments: prev.appointments.map((a) => a.id === appt.id
+        ? { ...a, startsAt: startsAt.toISOString(), endsAt: check.endsAt!.toISOString(), whenLabel: formatDateTime(startsAt), updatedAt: at } : a),
+      audit: appendAudit(prev, [auditEvent('equipe', 'agendamento_remarcado', `Remarcado pela equipe: ${appt.serviceName} para ${formatDateTime(startsAt)}`, appt.conversationId)]),
+      conversations: prev.conversations.map((c) => c.id === appt.conversationId ? {
+        ...c, updatedAt: at,
+        messages: [...c.messages, { id: uid(), role: 'sistema' as const, at, text: `A equipe remarcou: ${appt.serviceName}, ${formatDateTime(startsAt)}.` }],
+      } : c),
+    }));
+    setNotice('Agendamento remarcado e cliente avisado.');
   }
 
   function exportData() {
     const blob = new Blob([exportState(state)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'lume-demo-dados.json';
-    a.click();
-    URL.revokeObjectURL(url);
+    const url = URL.createObjectURL(blob); const a = document.createElement('a');
+    a.href = url; a.download = 'lume-dados-locais.json'; a.click(); URL.revokeObjectURL(url);
     setNotice('Dados locais exportados em JSON.');
   }
-
   function eraseData() {
     if (!window.confirm('Apagar todos os dados locais do Lume neste aparelho e voltar à demo inicial?')) return;
-    clearState(localStorage);
-    setState(seedState());
+    clearState(localStorage); setState(seedState()); setKbEpoch((n) => n + 1); setView('cliente');
     setNotice('Dados locais apagados. Demo restaurada.');
   }
+
+  const filteredConversations = state.conversations.filter((c) => {
+    const lastIntent = [...c.messages].reverse().find((m) => m.role === 'lume')?.intent;
+    const haystack = normalizeSearch(`${c.customerLabel} ${c.customerName ?? ''} ${c.customerPhone ?? ''} ${c.messages.map((m) => m.text).join(' ')}`);
+    return (!search || haystack.includes(normalizeSearch(search)))
+      && (statusFilter === 'todas' || c.status === statusFilter)
+      && (intentFilter === 'todas' || lastIntent === intentFilter);
+  });
+  const upcoming = state.appointments.filter((a) => a.status === 'confirmado')
+    .sort((a, b) => String(a.startsAt ?? '9999').localeCompare(String(b.startsAt ?? '9999')));
+  const todayService = state.kb.services[0];
+  const todaySlots = todayService ? slotsForDay(state.kb, todayService, state.appointments, new Date()) : [];
+  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
+  const tomorrowSlots = todayService ? slotsForDay(state.kb, todayService, state.appointments, tomorrow) : [];
 
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand">
           <span className="logo" aria-hidden="true">L</span>
-          <div>
-            <h1>Lume</h1>
-            <p>{state.kb.businessName} · demo fictícia</p>
+          <div className="brand-text">
+            <h1>{state.kb.businessName}</h1>
+            <p><span className={`presence ${paused ? 'paused' : ''}`} aria-hidden="true" />
+              {view === 'cliente' ? STATUS_LABEL[active.status] : 'Painel operacional'} · atendimento Lume</p>
           </div>
         </div>
-        <span className="badge">Etapa 1 · local</span>
+        <nav className="view-switch" aria-label="Alternar entre cliente e negócio">
+          <button type="button" aria-pressed={view === 'cliente'} className={view === 'cliente' ? 'on' : ''} onClick={() => setView('cliente')}>Cliente</button>
+          <button type="button" aria-pressed={view === 'negocio'} className={view === 'negocio' ? 'on' : ''} onClick={() => setView('negocio')}>
+            Negócio{pending.length > 0 && <span className="count" aria-label={`${pending.length} pendências`}>{pending.length}</span>}
+          </button>
+        </nav>
       </header>
 
-      <nav className="view-switch" aria-label="Alternar entre cliente e negócio">
-        <button type="button" aria-pressed={view === 'cliente'} className={view === 'cliente' ? 'on' : ''} onClick={() => setView('cliente')}>
-          💬 Cliente
-        </button>
-        <button type="button" aria-pressed={view === 'negocio'} className={view === 'negocio' ? 'on' : ''} onClick={() => setView('negocio')}>
-          🗂️ Negócio{pending.length > 0 ? ` (${pending.length})` : ''}
-        </button>
-      </nav>
-
       <p className="sr-only" role="status" aria-live="polite">{notice}</p>
-      {notice && <p className="notice" aria-hidden="true">{notice}</p>}
+      {notice && <div className="notice" role="status"><span>{notice}</span>
+        <button type="button" aria-label="Fechar aviso" onClick={() => setNotice('')}>×</button></div>}
 
       {view === 'cliente' ? (
-        <main className="chat-wrap">
+        <main className="chat-shell">
           <div className="chat-head">
-            <div>
-              <strong>{active.customerLabel}</strong>
-              <span className={`chip chip-${active.status}`}>{STATUS_LABEL[active.status]}</span>
+            <div className="avatar" aria-hidden="true">{(active.customerName ?? active.customerLabel).slice(0, 1).toUpperCase()}</div>
+            <div className="chat-head-text">
+              <strong>{contactLabel(active)}</strong>
+              <span>{paused ? 'Agente pausado · equipe responde' : 'Resposta imediata · aprovação humana p/ agendar'}</span>
             </div>
-            <button type="button" className="ghost" onClick={newConversation}>+ Nova conversa</button>
+            <button type="button" className="ghost small" onClick={newConversation}>Nova conversa</button>
           </div>
 
-          <section className="chat" aria-label="Conversa com o Lume" aria-live="polite">
+          <details className="biz-info">
+            <summary>Serviços, horários e endereço</summary>
+            <div>
+              <p>{state.kb.services.map((s) => `${s.name} ${formatBRL(s.priceBRL)}`).join(' · ')}</p>
+              <p>{state.kb.address}</p>
+              <p>{state.kb.hours.filter((h) => !h.closed).slice(0, 3).map((h) => `${h.label} ${h.open}–${h.close}`).join(' · ')}</p>
+            </div>
+          </details>
+
+          {paused && <p className="paused-banner" role="status">
+            {active.status === 'aguardando_humano'
+              ? 'Você está na fila da equipe. O Lume está pausado; pode continuar escrevendo.'
+              : 'Uma pessoa da equipe está atendendo. O Lume está pausado nesta conversa.'}
+          </p>}
+
+          <section className="chat" ref={chatRef} aria-label="Conversa" aria-live="polite">
             {active.messages.map((m) => (
-              <article key={m.id} className={`msg msg-${m.role}`}>
-                <p>{m.text}</p>
-                {m.role === 'lume' && m.intent && (
-                  <footer>
-                    {INTENT_LABEL[m.intent]} · confiança {Math.round((m.confidence ?? 0) * 100)}% · {m.source}
-                  </footer>
-                )}
+              <article key={m.id} className={`msg-row ${m.role}`}>
+                {(m.role === 'lume' || m.role === 'humano') &&
+                  <span className="msg-avatar" aria-hidden="true">{m.role === 'lume' ? 'L' : 'E'}</span>}
+                <div className={`msg msg-${m.role}`}>
+                  <span className="sr-only">{m.role === 'cliente' ? 'Você' : m.role === 'lume' ? 'Lume' : m.role === 'humano' ? 'Equipe' : 'Sistema'} às {timeOf(m.at)}: </span>
+                  <p>{m.text}</p>
+                  <time dateTime={m.at}>{timeOf(m.at)}</time>
+                </div>
               </article>
             ))}
-            <div ref={chatEndRef} />
+            {typing && <article className="msg-row lume" aria-label="Lume está digitando">
+              <span className="msg-avatar" aria-hidden="true">L</span>
+              <div className="msg msg-lume typing"><span /><span /><span /></div>
+            </article>}
           </section>
 
-          <div className="suggestions" aria-label="Sugestões de mensagem">
-            {SUGGESTIONS.map((s) => (
-              <button key={s} type="button" onClick={() => send(s)}>{s}</button>
-            ))}
+          <div className="composer-zone">
+            <button type="button" className="suggestions-toggle" aria-expanded={suggestionsOpen}
+              onClick={() => setSuggestionsOpen((v) => !v)}>
+              Sugestões {suggestionsOpen ? '▾' : '▸'}
+            </button>
+            {suggestionsOpen && <div className="suggestions" aria-label="Sugestões de mensagem">
+              {SUGGESTIONS.map((s) => <button key={s} type="button" disabled={typing} onClick={() => send(s)}>{s}</button>)}
+            </div>}
+            <form className="composer" onSubmit={(e) => { e.preventDefault(); send(draft); }}>
+              <label className="sr-only" htmlFor="msg-input">Mensagem</label>
+              <input id="msg-input" value={draft} onChange={(e) => setDraft(e.target.value)}
+                placeholder={paused ? 'Escreva para a equipe…' : 'Escreva sua mensagem…'}
+                autoComplete="off" maxLength={500} enterKeyHint="send" />
+              <button type="submit" className="primary send" disabled={!draft.trim() || typing} aria-label="Enviar mensagem">➤</button>
+            </form>
           </div>
-
-          <form
-            className="composer"
-            onSubmit={(e) => { e.preventDefault(); send(draft); }}
-          >
-            <label className="sr-only" htmlFor="msg-input">Mensagem para o Lume</label>
-            <input
-              id="msg-input" value={draft} onChange={(e) => setDraft(e.target.value)}
-              placeholder="Escreva como cliente…" autoComplete="off" maxLength={500}
-            />
-            <button type="submit" className="primary">Enviar</button>
-          </form>
-          <p className="hint">Demo: nenhum dado sai deste aparelho. Agendamentos só valem após aprovação no painel do negócio.</p>
         </main>
       ) : (
         <main className="panel">
-          <section className="stats" aria-label="Resumo operacional">
-            <div><strong>{state.conversations.length}</strong><span>conversas</span></div>
-            <div><strong>{pending.length}</strong><span>ações pendentes</span></div>
-            <div><strong>{state.appointments.length}</strong><span>agendamentos aprovados</span></div>
-            <div><strong>{state.conversations.filter((c) => c.status !== 'com_lume').length}</strong><span>com humano / aguardando</span></div>
-          </section>
-
-          <section aria-labelledby="pendentes-h">
-            <h2 id="pendentes-h">Ações pendentes de aprovação</h2>
-            {pending.length === 0 && <p className="empty">Nada pendente. Peça um agendamento na tela do cliente para ver aqui.</p>}
-            {pending.map((a) => (
-              <article key={a.id} className="card action-card">
-                <div>
-                  <strong>{a.kind === 'agendamento' ? '📅 Agendamento' : a.kind === 'cancelamento' ? '✖️ Cancelamento' : '👋 Transferência humana'}</strong>
-                  <p>{a.summary}</p>
-                  <small>{state.conversations.find((c) => c.id === a.conversationId)?.customerLabel ?? 'Conversa'}</small>
-                </div>
-                <div className="row">
-                  <button type="button" className="primary" onClick={() => decide(a, true)}>Aprovar</button>
-                  <button type="button" className="danger-ghost" onClick={() => decide(a, false)}>Recusar</button>
-                </div>
-              </article>
-            ))}
-          </section>
-
-          <section aria-labelledby="conversas-h">
-            <h2 id="conversas-h">Conversas</h2>
-            {state.conversations.map((c) => {
-              const last = [...c.messages].reverse().find((m) => m.role === 'lume');
+          <section aria-labelledby="pendentes-h" className="panel-card urgent">
+            <div className="section-head"><h2 id="pendentes-h">Pendências</h2><span className="pill">{pending.length}</span></div>
+            {pending.length === 0 && <p className="empty">Nada aguardando decisão. Novas solicitações aparecem aqui primeiro.</p>}
+            {pending.map((a) => {
+              const conv = state.conversations.find((c) => c.id === a.conversationId);
               return (
-                <article key={c.id} className={`card ${c.id === active.id ? 'selected' : ''}`}>
+                <article key={a.id} className={`action-card priority-${a.priority}`}>
                   <div className="row between">
-                    <strong>{c.customerLabel}</strong>
-                    <span className={`chip chip-${c.status}`}>{STATUS_LABEL[c.status]}</span>
+                    <strong>{KIND_LABEL[a.kind]}</strong>
+                    <span className={`priority priority-${a.priority}`}>{a.priority}</span>
                   </div>
-                  {last?.intent && (
-                    <p className="meta">
-                      Última intenção: {INTENT_LABEL[last.intent]} · confiança {Math.round((last.confidence ?? 0) * 100)}%
-                      <br />Fonte: {last.source}
-                    </p>
-                  )}
+                  <p className="action-summary">{a.summary}</p>
+                  <dl className="action-meta">
+                    <div><dt>Cliente</dt><dd>{contactLabel(conv, a)}</dd></div>
+                    <div><dt>Espera</dt><dd>{waitLabel(a.createdAt)}</dd></div>
+                    <div><dt>Mensagem</dt><dd>“{a.originalMessage}”</dd></div>
+                  </dl>
                   <div className="row">
-                    <button type="button" className="ghost" onClick={() => { setState((p) => ({ ...p, activeConversationId: c.id })); setView('cliente'); }}>
-                      Abrir chat
+                    <button type="button" className="primary" onClick={() => decide(a, true)}>
+                      {a.kind === 'transferencia' ? 'Assumir e responder' : 'Aprovar'}
                     </button>
-                    {c.status !== 'com_humano' ? (
-                      <button type="button" className="ghost" onClick={() => setConversationStatus(c.id, 'com_humano')}>Assumir como humano</button>
-                    ) : (
-                      <button type="button" className="ghost" onClick={() => setConversationStatus(c.id, 'com_lume')}>Devolver ao Lume</button>
-                    )}
+                    <button type="button" className="danger-ghost" onClick={() => decide(a, false)}>
+                      {a.kind === 'transferencia' ? 'Devolver ao Lume' : 'Recusar'}
+                    </button>
+                    <button type="button" className="ghost" onClick={() => setState((p) => ({ ...p, activeConversationId: a.conversationId }))}>Ver conversa</button>
                   </div>
                 </article>
               );
             })}
-            {lastAgentMsg?.intent && (
-              <p className="meta">Conversa ativa — intenção atual: {INTENT_LABEL[lastAgentMsg.intent]} ({Math.round((lastAgentMsg.confidence ?? 0) * 100)}%) · {lastAgentMsg.source}</p>
-            )}
           </section>
 
-          <section aria-labelledby="agenda-h">
-            <h2 id="agenda-h">Agendamentos aprovados</h2>
-            {state.appointments.length === 0 && <p className="empty">Nenhum ainda — aprovação no painel é obrigatória.</p>}
-            {state.appointments.map((a) => (
-              <p key={a.id} className="card">📅 {a.serviceName} {a.whenLabel}</p>
+          <section className="kpis" aria-label="Indicadores rápidos">
+            <div><strong>{metrics.pending}</strong><span>pendências</span></div>
+            <div><strong>{metrics.waitingHuman}</strong><span>aguardando humano</span></div>
+            <div><strong>{metrics.confirmedAppointments}</strong><span>agendados</span></div>
+            <div><strong>{Math.round(metrics.avgConfidence * 100)}%</strong><span>confiança média</span></div>
+          </section>
+
+          <section aria-labelledby="agenda-h" className="panel-card">
+            <div className="section-head"><h2 id="agenda-h">Agenda</h2><span className="pill">{upcoming.length}</span></div>
+            {todayService && <p className="meta">Livres p/ {todayService.name}: hoje {todaySlots.length ? todaySlots.slice(0, 6).map((d) => timeOf(d.toISOString())).join(' · ') : 'nenhum'}
+              {' '}· amanhã {tomorrowSlots.length ? tomorrowSlots.slice(0, 6).map((d) => timeOf(d.toISOString())).join(' · ') : 'nenhum'}</p>}
+            {upcoming.length === 0 && <p className="empty">Nenhum agendamento confirmado. Aprove uma solicitação acima.</p>}
+            {upcoming.map((a) => (
+              <article key={a.id} className="agenda-item">
+                <div>
+                  <strong>{a.serviceName}</strong>
+                  <p>{a.whenLabel} · {a.customerName ?? 'Cliente'}{a.customerPhone ? ` · ${a.customerPhone}` : ''}</p>
+                </div>
+                <div className="agenda-controls">
+                  <label>Remarcar para
+                    <input type="datetime-local" value={reschedule[a.id] ?? toLocalInput(a.startsAt)}
+                      onChange={(e) => setReschedule((r) => ({ ...r, [a.id]: e.target.value }))} />
+                  </label>
+                  <button type="button" className="ghost" onClick={() => panelReschedule(a)}>Remarcar</button>
+                  <button type="button" className="danger-ghost" onClick={() => panelCancel(a)}>Cancelar</button>
+                </div>
+              </article>
             ))}
+            {state.appointments.some((a) => a.status === 'cancelado') &&
+              <p className="meta">{state.appointments.filter((a) => a.status === 'cancelado').length} cancelado(s) no histórico local.</p>}
           </section>
 
-          <section aria-labelledby="base-h">
-            <h2 id="base-h">Base de conhecimento (editável, local)</h2>
-            <p className="meta">O Lume só afirma o que estiver aqui. Edite e teste na tela do cliente.</p>
-            <label>Nome do negócio
-              <input value={state.kb.businessName} onChange={(e) => updateKb({ businessName: e.target.value })} />
-            </label>
-            <label>Endereço
-              <input value={state.kb.address} onChange={(e) => updateKb({ address: e.target.value })} />
-            </label>
-            <label>Formas de pagamento (separadas por vírgula)
-              <input
-                value={state.kb.paymentMethods.join(', ')}
-                onChange={(e) => updateKb({ paymentMethods: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })}
-              />
-            </label>
-            <h3>Serviços e preços</h3>
-            {state.kb.services.map((s) => (
-              <div key={s.id} className="service-edit">
-                <span>{s.name} <small>({s.durationMin} min)</small></span>
-                <label className="sr-only" htmlFor={`price-${s.id}`}>Preço de {s.name} em reais</label>
-                <input
-                  id={`price-${s.id}`} type="number" min={0} step={1} value={s.priceBRL}
-                  onChange={(e) => updateKb({
-                    services: state.kb.services.map((x) => x.id === s.id ? { ...x, priceBRL: Number(e.target.value) || 0 } : x),
-                  })}
-                />
-                <span aria-hidden="true">{formatBRL(s.priceBRL)}</span>
+          <section aria-labelledby="conversas-h" className="panel-card">
+            <div className="section-head"><h2 id="conversas-h">Conversas</h2><span className="pill">{filteredConversations.length}</span></div>
+            <div className="filters">
+              <label>Buscar<input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Nome, telefone ou texto" /></label>
+              <label>Status<select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option value="todas">Todas</option><option value="com_lume">Com Lume</option>
+                <option value="aguardando_humano">Aguardando humano</option><option value="com_humano">Com equipe</option>
+              </select></label>
+              <label>Intenção<select value={intentFilter} onChange={(e) => setIntentFilter(e.target.value)}>
+                <option value="todas">Todas</option>
+                {Object.entries(INTENT_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select></label>
+            </div>
+            {filteredConversations.length === 0 && <p className="empty">Nenhuma conversa com esses filtros.</p>}
+            <div className="conversation-list">
+              {filteredConversations.map((c) => {
+                const last = c.messages[c.messages.length - 1];
+                const lastAgent = [...c.messages].reverse().find((m) => m.role === 'lume');
+                return (
+                  <button key={c.id} type="button" aria-pressed={c.id === active.id}
+                    className={`conversation-item ${c.id === active.id ? 'selected' : ''}`}
+                    onClick={() => setState((p) => ({ ...p, activeConversationId: c.id }))}>
+                    <span className="avatar" aria-hidden="true">{(c.customerName ?? c.customerLabel).slice(0, 1).toUpperCase()}</span>
+                    <span className="conversation-text">
+                      <strong>{contactLabel(c)}</strong>
+                      <small>{last?.text}</small>
+                      {lastAgent?.intent && <small className="tech">{INTENT_LABEL[lastAgent.intent]} · {Math.round((lastAgent.confidence ?? 0) * 100)}% · {lastAgent.source}</small>}
+                    </span>
+                    <span className={`chip chip-${c.status}`}>{STATUS_LABEL[c.status]}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="human-box">
+              <div className="row between">
+                <h3>Responder como equipe</h3>
+                <span className={`chip chip-${active.status}`}>{STATUS_LABEL[active.status]}</span>
+              </div>
+              <p className="meta">{contactLabel(active)} · última atividade {waitLabel(active.updatedAt)}</p>
+              <div className="thread-preview" aria-label="Últimas mensagens da conversa selecionada">
+                {active.messages.slice(-6).map((m) => (
+                  <p key={m.id} className={`preview ${m.role}`}>
+                    <strong>{m.role === 'cliente' ? 'Cliente' : m.role === 'lume' ? 'Lume' : m.role === 'humano' ? 'Equipe' : 'Sistema'}</strong>
+                    <span>{m.text}</span><time dateTime={m.at}>{timeOf(m.at)}</time>
+                    {m.role === 'lume' && m.intent && <small>{INTENT_LABEL[m.intent]} · {Math.round((m.confidence ?? 0) * 100)}% · {m.source}</small>}
+                  </p>
+                ))}
+              </div>
+              <div className="quick-replies" aria-label="Respostas rápidas">
+                {state.kb.quickReplies.map((q) => (
+                  <button key={q.id} type="button" onClick={() => { setHumanDraft(q.text); humanRef.current?.focus(); }}>{q.label}</button>
+                ))}
+              </div>
+              <label>Mensagem da equipe
+                <textarea ref={humanRef} value={humanDraft} onChange={(e) => setHumanDraft(e.target.value)}
+                  rows={3} maxLength={1000} placeholder="Escreva a resposta para o cliente…" />
+              </label>
+              <div className="row">
+                <button type="button" className="primary" disabled={!humanDraft.trim()} onClick={sendHuman}>Enviar como equipe</button>
+                {active.status !== 'com_humano'
+                  ? <button type="button" className="ghost" onClick={() => setStatus(active.id, 'com_humano')}>Assumir conversa</button>
+                  : <button type="button" className="ghost" onClick={() => setStatus(active.id, 'com_lume')}>Devolver ao Lume</button>}
+                <button type="button" className="ghost" onClick={() => setView('cliente')}>Abrir visão do cliente</button>
+              </div>
+            </div>
+          </section>
+
+          <KbEditor key={kbEpoch} kb={state.kb} onSave={(kb) => {
+            setState((prev) => ({
+              ...prev, kb,
+              audit: appendAudit(prev, [auditEvent('equipe', 'base_atualizada', 'Base de conhecimento atualizada e validada.')]),
+            }));
+            setNotice('Base salva neste aparelho.');
+          }} />
+
+          <section aria-labelledby="metricas-h" className="panel-card">
+            <h2 id="metricas-h">Métricas locais</h2>
+            <div className="metrics-grid">
+              <div><strong>{metrics.conversations}</strong><span>conversas</span></div>
+              <div><strong>{metrics.agentReplies}</strong><span>respostas do Lume</span></div>
+              <div><strong>{Math.round(metrics.handoffRate * 100)}%</strong><span>transferências/respostas</span></div>
+              <div><strong>{metrics.approvedActions}/{metrics.approvedActions + metrics.rejectedActions}</strong><span>ações aprovadas</span></div>
+              <div><strong>{metrics.cancelledAppointments}</strong><span>cancelamentos</span></div>
+              <div><strong>{metrics.handoffs}</strong><span>transferências</span></div>
+            </div>
+            <h3>Intenções</h3>
+            {metrics.intentCounts.length === 0 && <p className="empty">Sem respostas ainda.</p>}
+            {metrics.intentCounts.map(({ intent, count }) => (
+              <div key={intent} className="bar-row">
+                <span>{INTENT_LABEL[intent]}</span>
+                <span className="bar"><span style={{ width: `${Math.max(6, count / Math.max(1, metrics.agentReplies) * 100)}%` }} /></span>
+                <strong>{count}</strong>
               </div>
             ))}
-            <h3>Horários</h3>
-            {state.kb.hours.map((h, i) => (
-              <div key={h.day} className="service-edit">
-                <span>{h.day}</span>
-                <label className="sr-only" htmlFor={`hours-${i}`}>Horário de {h.day}</label>
-                <input
-                  id={`hours-${i}`} value={h.label}
-                  onChange={(e) => updateKb({ hours: state.kb.hours.map((x, j) => j === i ? { ...x, label: e.target.value } : x) })}
-                />
-              </div>
-            ))}
           </section>
 
-          <section aria-labelledby="dados-h">
+          <section aria-labelledby="auditoria-h" className="panel-card">
+            <h2 id="auditoria-h">Auditoria</h2>
+            {state.audit.length === 0 && <p className="empty">Nenhum evento registrado.</p>}
+            <ol className="audit-list">
+              {state.audit.slice(0, 30).map((e) => (
+                <li key={e.id}><time dateTime={e.at}>{dateTimeOf(e.at)}</time>
+                  <span className={`actor actor-${e.actor}`}>{e.actor}</span><span>{e.summary}</span></li>
+              ))}
+            </ol>
+          </section>
+
+          <section aria-labelledby="dados-h" className="panel-card">
             <h2 id="dados-h">Dados locais</h2>
-            <p className="meta">Tudo fica no localStorage deste aparelho. Sem conta, sem servidor, sem dados reais.</p>
+            <p className="meta">Demo sem backend: conversas, agenda, base e auditoria ficam neste aparelho. Não use dados reais.</p>
             <div className="row">
               <button type="button" className="ghost" onClick={exportData}>Exportar JSON</button>
               <button type="button" className="danger-ghost" onClick={eraseData}>Apagar dados locais</button>
@@ -376,10 +584,123 @@ export default function App() {
           </section>
         </main>
       )}
-
-      <footer className="foot">
-        Lume · portfólio demo · 100% gratuito · desenvolvido a partir de Android · motor determinístico, sem IA generativa nesta etapa
-      </footer>
     </div>
+  );
+}
+
+function normalizeSearch(text: string): string {
+  return text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+
+function KbEditor({ kb, onSave }: { kb: KnowledgeBase; onSave: (kb: KnowledgeBase) => void }) {
+  const [draft, setDraft] = useState<KnowledgeBase>(() => structuredClone(kb));
+  const [priceText, setPriceText] = useState<Record<string, string>>(() =>
+    Object.fromEntries(kb.services.map((s) => [s.id, s.priceBRL.toFixed(2).replace('.', ',')])));
+  const [savedAt, setSavedAt] = useState<string | null>(null);
+  const [attempted, setAttempted] = useState(false);
+  const errors = validateKnowledgeBase(draft);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(kb);
+  const patch = (p: Partial<KnowledgeBase>) => setDraft((d) => ({ ...d, ...p }));
+
+  function save() {
+    setAttempted(true);
+    if (errors.length) return;
+    onSave(structuredClone(draft));
+    setSavedAt(new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }));
+  }
+
+  return (
+    <section aria-labelledby="base-h" className="panel-card">
+      <div className="section-head"><h2 id="base-h">Base de conhecimento</h2>
+        <span className={`save-state ${dirty ? 'dirty' : ''}`}>{dirty ? 'Alterações não salvas' : savedAt ? `Salvo às ${savedAt}` : 'Salvo'}</span></div>
+      <p className="meta">O Lume só afirma o que estiver aqui. Valide e salve para aplicar no chat.</p>
+      {attempted && errors.length > 0 && <div className="errors" role="alert">
+        <strong>Corrija antes de salvar:</strong><ul>{errors.map((e) => <li key={e}>{e}</li>)}</ul></div>}
+
+      <label>Nome do negócio<input value={draft.businessName} onChange={(e) => patch({ businessName: e.target.value })} /></label>
+      <label>Frase de apresentação<input value={draft.tagline} onChange={(e) => patch({ tagline: e.target.value })} /></label>
+      <label>Endereço<textarea rows={2} value={draft.address} onChange={(e) => patch({ address: e.target.value })} /></label>
+      <label>Referência<input value={draft.reference} onChange={(e) => patch({ reference: e.target.value })} /></label>
+      <label>Pagamentos (separados por vírgula)
+        <input value={draft.paymentMethods.join(', ')}
+          onChange={(e) => patch({ paymentMethods: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })} /></label>
+
+      <div className="row between"><h3>Serviços</h3>
+        <button type="button" className="ghost small" onClick={() => {
+          const id = uid();
+          patch({ services: [...draft.services, { id, name: 'Novo serviço', priceBRL: 0, durationMin: 30, description: '' }] });
+          setPriceText((p) => ({ ...p, [id]: '0,00' }));
+        }}>Adicionar serviço</button></div>
+      {draft.services.map((s) => (
+        <fieldset key={s.id} className="edit-card">
+          <legend>{s.name || 'Serviço'}</legend>
+          <label>Nome<input value={s.name} onChange={(e) => patch({ services: draft.services.map((x) => x.id === s.id ? { ...x, name: e.target.value } : x) })} /></label>
+          <div className="two-col">
+            <label>Preço (R$)<input inputMode="decimal" value={priceText[s.id] ?? ''}
+              aria-invalid={parseBRL(priceText[s.id] ?? '') === null}
+              onChange={(e) => {
+                setPriceText((p) => ({ ...p, [s.id]: e.target.value }));
+                const value = parseBRL(e.target.value);
+                if (value !== null) patch({ services: draft.services.map((x) => x.id === s.id ? { ...x, priceBRL: value } : x) });
+              }} />
+              <small>{parseBRL(priceText[s.id] ?? '') === null ? 'Use ex.: 45,90' : formatBRL(s.priceBRL)}</small></label>
+            <label>Duração (min)<input type="number" min={5} max={480} step={5} value={s.durationMin}
+              onChange={(e) => patch({ services: draft.services.map((x) => x.id === s.id ? { ...x, durationMin: Number(e.target.value) } : x) })} /></label>
+          </div>
+          <label>Descrição<input value={s.description} onChange={(e) => patch({ services: draft.services.map((x) => x.id === s.id ? { ...x, description: e.target.value } : x) })} /></label>
+          <button type="button" className="danger-ghost small" disabled={draft.services.length <= 1}
+            onClick={() => patch({ services: draft.services.filter((x) => x.id !== s.id) })}>Remover serviço</button>
+        </fieldset>
+      ))}
+
+      <h3>Horários por dia</h3>
+      {[...draft.hours].sort((a, b) => a.weekday - b.weekday).map((h) => (
+        <div key={h.weekday} className="hours-row">
+          <strong>{h.label}</strong>
+          <label className="check"><input type="checkbox" checked={h.closed}
+            onChange={(e) => patch({ hours: draft.hours.map((x) => x.weekday === h.weekday ? { ...x, closed: e.target.checked } : x) })} /> Fechado</label>
+          <label>Abre<input type="time" disabled={h.closed} value={h.open}
+            onChange={(e) => patch({ hours: draft.hours.map((x) => x.weekday === h.weekday ? { ...x, open: e.target.value } : x) })} /></label>
+          <label>Fecha<input type="time" disabled={h.closed} value={h.close}
+            onChange={(e) => patch({ hours: draft.hours.map((x) => x.weekday === h.weekday ? { ...x, close: e.target.value } : x) })} /></label>
+        </div>
+      ))}
+
+      <div className="row between"><h3>FAQ</h3>
+        <button type="button" className="ghost small" onClick={() => patch({
+          faqs: [...draft.faqs, { id: uid(), question: '', answer: '', keywords: '' }],
+        })}>Adicionar FAQ</button></div>
+      {draft.faqs.map((f) => (
+        <fieldset key={f.id} className="edit-card"><legend>{f.question || 'Nova FAQ'}</legend>
+          <label>Pergunta<input value={f.question} onChange={(e) => patch({ faqs: draft.faqs.map((x) => x.id === f.id ? { ...x, question: e.target.value } : x) })} /></label>
+          <label>Resposta<textarea rows={2} value={f.answer} onChange={(e) => patch({ faqs: draft.faqs.map((x) => x.id === f.id ? { ...x, answer: e.target.value } : x) })} /></label>
+          <label>Palavras-chave<input value={f.keywords} onChange={(e) => patch({ faqs: draft.faqs.map((x) => x.id === f.id ? { ...x, keywords: e.target.value } : x) })} /></label>
+          <button type="button" className="danger-ghost small" onClick={() => patch({ faqs: draft.faqs.filter((x) => x.id !== f.id) })}>Remover FAQ</button>
+        </fieldset>
+      ))}
+
+      <div className="row between"><h3>Respostas rápidas da equipe</h3>
+        <button type="button" className="ghost small" onClick={() => patch({
+          quickReplies: [...draft.quickReplies, { id: uid(), label: '', text: '' }],
+        })}>Adicionar</button></div>
+      {draft.quickReplies.map((q) => (
+        <fieldset key={q.id} className="edit-card"><legend>{q.label || 'Resposta rápida'}</legend>
+          <label>Rótulo<input value={q.label} onChange={(e) => patch({ quickReplies: draft.quickReplies.map((x) => x.id === q.id ? { ...x, label: e.target.value } : x) })} /></label>
+          <label>Texto<textarea rows={2} value={q.text} onChange={(e) => patch({ quickReplies: draft.quickReplies.map((x) => x.id === q.id ? { ...x, text: e.target.value } : x) })} /></label>
+          <button type="button" className="danger-ghost small" onClick={() => patch({ quickReplies: draft.quickReplies.filter((x) => x.id !== q.id) })}>Remover</button>
+        </fieldset>
+      ))}
+
+      <label>Política de agendamento<textarea rows={2} value={draft.bookingPolicy} onChange={(e) => patch({ bookingPolicy: e.target.value })} /></label>
+      <label>Política de cancelamento<textarea rows={2} value={draft.cancellationPolicy} onChange={(e) => patch({ cancellationPolicy: e.target.value })} /></label>
+      <div className="row sticky-save">
+        <button type="button" className="primary" disabled={!dirty} onClick={save}>Salvar base</button>
+        <button type="button" className="ghost" disabled={!dirty} onClick={() => {
+          setDraft(structuredClone(kb));
+          setPriceText(Object.fromEntries(kb.services.map((s) => [s.id, s.priceBRL.toFixed(2).replace('.', ',')])));
+          setAttempted(false);
+        }}>Descartar alterações</button>
+      </div>
+    </section>
   );
 }

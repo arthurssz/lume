@@ -36,9 +36,15 @@ try {
   }
 
   const sw = await (await fetch(base + '/sw.js')).text();
-  if (!sw.includes('lume-v1')) throw new Error('service worker inesperado');
+  if (!sw.includes('lume-v2')) throw new Error('service worker inesperado');
 
-  console.log('e2e-smoke OK — shell, manifest PWA e service worker respondem.');
+  const asset = index.match(/src="([^"]+\.js)"/)?.[1];
+  if (!asset) throw new Error('bundle JS não encontrado no index');
+  const js = await (await fetch(base + asset)).text();
+  for (const marker of ['Pendências', 'Responder como equipe', 'Base de conhecimento', 'Auditoria', 'Agente pausado']) {
+    if (!js.includes(marker)) throw new Error('bundle sem marcador da Etapa 2: ' + marker);
+  }
+  console.log('e2e-smoke OK — shell, PWA e marcadores da Etapa 2 respondem.');
 } finally {
   try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill('SIGTERM'); }
 }

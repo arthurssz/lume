@@ -1,1 +1,32 @@
-{"dependencies":{"react":"^19.0.0","react-dom":"^19.0.0"},"description":"Lume — agente de atendimento demo para barbearia, com motor determinístico fundamentado e aprovação humana. / Demo barbershop support agent with a grounded deterministic engine and human approval.","devDependencies":{"@types/node":"^26.6.12","@types/react":"^19.0.0","@types/react-dom":"^19.0.0","@vitejs/plugin-react":"^6.3.1","typescript":"^7.1.2","vite":"^8.4.4"},"engines":{"node":">=22.12.0"},"name":"lume","private":true,"scripts":{"build":"tsc -b && vite build","check:secrets":"node scripts/check-secrets.mjs","dev":"vite","lint":"npm run typecheck && npm run check:secrets","preview":"vite preview","test":"node --test src/lib/*.test.ts","test:e2e":"npm run build && node scripts/e2e-smoke.mjs","typecheck":"tsc -b --noEmit"},"type":"module","version":"0.1.0"}
+{
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "description": "Lume — agente de atendimento demo para barbearia, com agenda, aprovação humana e painel operacional. / Demo barbershop support agent with scheduling, human approval and operations panel.",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "name": "lume",
+  "private": true,
+  "scripts": {
+    "build": "tsc -b && vite build",
+    "check:secrets": "node scripts/check-secrets.mjs",
+    "dev": "vite",
+    "lint": "npm run typecheck && npm run check:secrets",
+    "preview": "vite preview",
+    "test": "node --test src/lib/*.test.ts",
+    "test:e2e": "npm run build && node scripts/e2e-smoke.mjs",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

@@ -1,90 +1,112 @@
 # Lume
 
-Demo: https://lume-souza.pages.dev/ — agente de atendimento demo para barbearia
+Demo publicada da Etapa 1: https://lume-souza.pages.dev/
 
-> **Status honesto:** Etapa 1 construída **localmente**, ainda **não publicada** e ainda
-> **não testada/aceita no Android pelo dono do projeto**. Código pronto ≠ publicado ≠ testado ≠ aceito.
+> **Status honesto:** Etapa 2 (redesenho + agenda/operação) construída e testada
+> **localmente**. Ainda **não publicada**, **não testada no Android** e **não
+> aceita** pelo dono do projeto. A demo no link acima continua sendo a Etapa 1
+> até uma publicação aprovada. Código pronto ≠ publicado ≠ testado ≠ aceito.
 
 ## Português
 
-O **Lume** é um projeto de portfólio: um agente de atendimento para uma barbearia
-**fictícia (demo)**, pensado para mostrar como um atendimento automatizado pode ser
-**fundamentado** (só afirma o que está na base de conhecimento), **transparente**
-(mostra intenção, confiança e fonte) e **supervisionado** (agendamento e cancelamento
-só valem após aprovação humana).
+O **Lume** é um projeto de portfólio: um agente de atendimento para uma
+barbearia **fictícia**, **fundamentado** (só afirma o que está na base de
+conhecimento), **supervisionado** (agendar/cancelar/remarcar só valem após
+aprovação humana) e **operacional** (o painel mostra pendências, agenda,
+métricas e auditoria; metadados técnicos ficam só no painel, não para o cliente).
 
 ### Regras do projeto
 
-- **100% gratuito** — sem serviços pagos, sem chaves de API nesta etapa.
+- **100% gratuito** — sem serviços pagos, sem chaves de API, sem backend nesta etapa.
 - **Desenvolvido a partir de um Android** — o dono aprova direção e etapas pelo celular.
 - **Sem dados reais** — negócio, preços, endereço e clientes são fictícios.
-- **Sem segredos** — nenhum token/chave no código (há um `check:secrets` no lint).
+- **Sem segredos** — nenhum token/chave no código (`check:secrets` no lint).
 
-### O que a Etapa 1 faz
+### O que a Etapa 2 faz
 
-- **Tela do cliente (chat)** mobile-first, com sugestões rápidas e metadados de cada
-  resposta (intenção, confiança e fonte na base).
-- **Painel do negócio** alternável no mobile: conversas, intenção/confiança/fonte,
-  **ações pendentes de aprovação**, transferência humana (assumir/devolver),
-  agendamentos aprovados e **base de conhecimento editável local**.
-- **Motor de intenções PT-BR determinístico** (sem IA generativa, sem rede):
-  preços, horários, agendamento, cancelamento, localização e pagamento.
-  Fora da base, ele **não inventa** — oferece transferência humana.
-- **Agendamento só após aprovação**: o chat registra a solicitação; a confirmação
-  só acontece quando a equipe aprova no painel.
-- **Persistência local** (`localStorage`), com **exportar JSON** e **apagar dados**.
-- **PWA** instalável (manifest + service worker) e acessibilidade básica
-  (rótulos, `aria-live`, foco visível, alvos de toque ≥ 44px, contraste no azul operacional).
+- **Chat em tela cheia** mobile-first: compositor fixo, sugestões recolhíveis,
+  presença/estado do agente, indicador de digitação, horários das mensagens e
+  banner de agente pausado quando a equipe assume ou está na fila.
+- **Painel com pendências primeiro**: prioridade, cliente/telefone, tempo de
+  espera e mensagem original; KPIs compactos depois.
+- **Humano assume e responde** pelo painel, com respostas rápidas editáveis e
+  devolução ao Lume. Transferência não é mais um “aprovar” ambíguo.
+- **Agenda de verdade (demo local)**: disponibilidade por dia/horário de
+  funcionamento, duração do serviço, conflito com agendamentos confirmados,
+  sugestão de horários livres, cancelar e remarcar pelo chat (com aprovação)
+  ou direto no painel (com validação e aviso ao cliente).
+- **Contato capturado**: nome/telefone ditos no chat aparecem no painel e nas
+  pendências.
+- **Base completa e validada**: adicionar/remover serviço, duração, preço em
+  R$ com máscara/validação, FAQ editável, horários por dia da semana,
+  respostas rápidas, políticas, indicador de alterações não salvas e salvamento
+  explícito.
+- **Busca e filtros** de conversas (texto, status, intenção), **métricas**
+  locais (confiança média, transferências, intenções, aprovações) e
+  **auditoria** de respostas, decisões e edições.
+- **Migração segura v1 → v2**: conversas, ações, agendamentos e edições da
+  Etapa 1 são preservados; estado corrompido é rejeitado e volta à demo.
+- **Acessibilidade**: alvos ≥ 44px, rótulos, `aria-live`, foco visível,
+  autor/horário para leitor de tela e `prefers-reduced-motion`.
+- **PWA** instalável (manifest + service worker `lume-v2`) e persistência
+  local com exportar JSON/apagar dados.
+
+### Limitações honestas
+
+- Sem backend e sem canal real (WhatsApp/webchat incorporável) ainda: cliente e
+  negócio são duas visões do mesmo aparelho/navegador.
+- Agenda é de uma cadeira só, sem profissionais, lembretes, pagamento ou
+  notificações. Conflito considera agendamentos confirmados locais.
+- Motor determinístico por intenções/FAQ, sem IA generativa: entende o escopo
+  cadastrado e transfere o resto, em vez de inventar.
+- `localStorage` não é cofre: proibido usar dados reais nesta etapa.
 
 ### Como rodar
 
 ```bash
 npm install
 npm run dev        # desenvolvimento
-npm test           # testes unitários (motor + persistência)
+npm test           # unitários: motor, agenda, migração, métricas, validação
 npm run lint       # typecheck + check de segredos
 npm run build      # build de produção
-npm run test:e2e   # build + smoke test leve do preview (shell/PWA)
+npm run test:e2e   # build + smoke do preview (shell/PWA/marcadores Etapa 2)
 ```
 
-### Segurança e privacidade (Etapa 1)
+### Segurança e privacidade
 
-- Tudo roda **no aparelho**: sem backend, sem conta, sem envio de dados.
-- A base editável e as conversas ficam no `localStorage`; exportar/apagar é do usuário.
-- Estado local corrompido é rejeitado por validação e volta à demo inicial.
+- Tudo roda **no aparelho**: sem conta, sem servidor, sem envio de dados.
 - Nenhuma variável de ambiente é necessária; `.env.example` documenta que
   variáveis `VITE_*` são públicas e **nunca** devem conter segredos.
-- Limitação conhecida: `localStorage` não é cofre — por isso a demo proíbe dados reais.
-  Etapas futuras com backend exigem autenticação, autorização por negócio e LGPD
-  (consentimento, retenção, exclusão) antes de qualquer cliente real.
+- Uso real exigiria backend com autenticação/autorização por negócio e LGPD
+  (consentimento, retenção, exclusão, opt-out) antes de qualquer cliente real.
 
 ### Roadmap
 
 | Etapa | Escopo | Status |
 |---|---|---|
-| 1 | Demo local: chat + painel, motor determinístico fundamentado, aprovação humana, PWA | Código pronto local; aguardando teste/aceite no Android |
-| 2 | Publicação gratuita da demo (hosting free) + teste real no Android | Não iniciado — depende de aprovação |
-| 3 | Agenda real demo: disponibilidade por dia/horário, conflitos, lembretes simulados | Planejado |
-| 4 | Multi-negócio demo + papéis (dono/equipe) ainda sem dados reais | Planejado |
-| 5 | Avaliação de IA generativa fundamentada (RAG na base) com guardrails e custo zero | Planejado — só se houver opção gratuita confiável |
-| 6 | Backend/autenticação/LGPD para uso real | Fora de escopo até decisão explícita |
+| 1 | Chat + painel, motor fundamentado, aprovação humana, PWA | Publicada na demo; visual/funcionalidades reprovados pelo dono |
+| 2 | Redesenho azul operacional, agenda/conflitos, humano responde, base completa, busca/métricas/auditoria, migração v1→v2 | Código pronto e testado local; aguardando publicação aprovada, teste no Android e aceite |
+| 3 | Memória/qualidade: avaliação de conversas, mais intenções e guardrails | Planejado |
+| 4 | Modelo local opcional gratuito, só se confiável no aparelho | Planejado |
+| 5 | Segurança, acessibilidade real (TalkBack/fonte grande) e portfólio | Planejado |
+| 6 | Backend/canal real/LGPD para uso real | Fora de escopo até decisão explícita |
 
 ---
 
 ## English
 
-**Lume** is a portfolio project: a support agent for a **fictional (demo) barbershop**,
-built to show how automated support can be **grounded** (it only states what is in the
-knowledge base), **transparent** (intent, confidence and source are shown) and
-**supervised** (bookings/cancellations only take effect after human approval).
+**Lume** is a portfolio support agent for a **fictional barbershop**: grounded
+(it only states what is in the knowledge base), supervised (booking/cancel/
+reschedule need human approval) and operational (pending-first panel, schedule
+with availability/conflicts, human replies with quick replies, editable
+services/FAQ/per-weekday hours with validation, conversation search/filters,
+local metrics and audit log, safe v1→v2 local migration).
 
-- **100% free** and **developed from an Android phone**; no real data, no secrets.
-- Stage 1: mobile-first customer chat + switchable business panel, deterministic
-  PT-BR intent engine (prices, hours, booking, cancellation, location, payment),
-  human handoff fallback instead of hallucination, editable local knowledge base,
-  local persistence with JSON export/erase, and an installable PWA.
-- **Honest status:** built locally only — not published, not yet tested/accepted
-  on Android by the project owner. Code-ready ≠ published ≠ tested ≠ accepted.
+- **100% free**, **developed from an Android phone**, no backend, no real
+  channel, no real data, no secrets.
+- **Honest status:** Stage 2 is built and tested locally only — not published
+  (the live demo is still Stage 1), not tested on Android, not accepted yet.
+  Code-ready ≠ published ≠ tested ≠ accepted.
 
 Run: `npm install && npm run dev` · Tests: `npm test` · Lint: `npm run lint` ·
 Build: `npm run build` · Light E2E smoke: `npm run test:e2e`.

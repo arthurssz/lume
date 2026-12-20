@@ -1,227 +1,270 @@
-import { formatBRL } from './knowledge.ts';
-import type { EngineResult, Intent, KnowledgeBase, Service } from './types.ts';
+import { formatBRL, formatHours } from './knowledge.ts';
+import { checkSlot, findAvailableSlots, formatDateTime, formatTime } from './schedule.ts';
+import type { Appointment, EngineContext, EngineResult, Intent, KnowledgeBase, Service } from './types.ts';
 
 /**
- * Motor de intenções determinístico (PT-BR), sem IA generativa e sem rede.
- *
- * Regras de fundamentação:
- * - Só afirma preços, horários, endereço e pagamentos presentes na base.
- * - Serviço/informação fora da base => não inventa; oferece transferência humana.
- * - Agendamento/cancelamento NUNCA são confirmados aqui: viram ação pendente
- *   para aprovação no painel do negócio.
+ * Motor determinístico PT-BR, sem IA generativa e sem rede.
+ * Só afirma o que está na base; fora da base transfere para humano.
+ * Agendar/cancelar/remarcar nunca confirma: vira ação pendente de aprovação.
  */
-
 export function normalize(text: string): string {
-  return text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/[^a-z0-9:\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9:/\s]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-const SIGNALS: Record<Exclude<Intent, 'desconhecido'>, string[]> = {
+const SIGNALS: Record<string, string[]> = {
   saudacao: ['ola', 'oi', 'bom dia', 'boa tarde', 'boa noite', 'eai', 'opa'],
   precos: ['quanto custa', 'quanto e', 'preco', 'valor', 'custa', 'tabela', 'quanto fica', 'quanto sai'],
-  horarios: [
-    'horario de funcionamento', 'que horas abre', 'que horas fecha', 'abre que horas',
-    'fecha que horas', 'funciona', 'aberto', 'abre domingo', 'abre sabado', 'horarios',
-  ],
-  agendamento: [
-    'agendar', 'agendamento', 'marcar', 'reservar', 'reserva', 'tem horario',
-    'tem vaga', 'horario disponivel', 'quero um horario', 'marcar um',
-  ],
-  cancelamento: ['cancelar', 'cancela', 'desmarcar', 'remarcar', 'nao vou conseguir ir', 'cancelamento'],
+  horarios: ['horario de funcionamento', 'que horas abre', 'que horas fecha', 'abre que horas', 'fecha que horas', 'funciona', 'aberto', 'abre domingo', 'abre sabado', 'horarios'],
+  agendamento: ['agendar', 'agendamento', 'marcar', 'reservar', 'reserva', 'tem horario', 'tem vaga', 'horario disponivel', 'horarios disponiveis', 'quero um horario', 'marcar um', 'disponibilidade'],
+  remarcacao: ['remarcar', 'reagendar', 'trocar meu horario', 'mudar meu horario', 'passar para'],
+  cancelamento: ['cancelar', 'cancela', 'desmarcar', 'nao vou conseguir ir', 'cancelamento'],
   localizacao: ['onde fica', 'endereco', 'localizacao', 'como chego', 'onde e', 'fica onde', 'mapa'],
   pagamento: ['pagamento', 'pix', 'cartao', 'aceita', 'forma de pagar', 'pagar', 'parcela', 'dinheiro'],
-  humano: [
-    'humano', 'atendente', 'falar com pessoa', 'falar com alguem', 'gerente',
-    'reclamacao', 'reclamar', 'problema serio', 'responsavel',
-  ],
+  humano: ['humano', 'atendente', 'falar com pessoa', 'falar com alguem', 'gerente', 'reclamacao', 'reclamar', 'problema serio', 'responsavel'],
 };
-
-const SERVICE_SYNONYMS: Record<string, string[]> = {
-  corte: ['corte', 'cabelo', 'cortar'],
-  barba: ['barba', 'barbear'],
-  combo: ['combo'],
-  sobrancelha: ['sobrancelha'],
+const SYNONYMS: Record<string, string[]> = {
+  corte: ['corte', 'cabelo', 'cortar'], barba: ['barba', 'barbear'],
+  combo: ['combo'], sobrancelha: ['sobrancelha'],
 };
-
-const DAYS = ['hoje', 'amanha', 'segunda', 'terca', 'quarta', 'quinta', 'sexta', 'sabado', 'domingo'];
+const WEEKDAYS: Record<string, number> = {
+  domingo: 0, segunda: 1, terca: 2, quarta: 3, quinta: 4, sexta: 5, sabado: 6,
+};
 
 export function findService(normalized: string, kb: KnowledgeBase): Service | undefined {
-  const wantsCorte = /\b(corte|cabelo|cortar)\b/.test(normalized);
-  const wantsBarba = /\b(barba|barbear)\b/.test(normalized);
-  if (/\bcombo\b/.test(normalized) || (wantsCorte && wantsBarba)) {
-    return kb.services.find((s) => s.id === 'combo');
+  const corte = /\b(corte|cabelo|cortar)\b/.test(normalized);
+  const barba = /\b(barba|barbear)\b/.test(normalized);
+  if (/\bcombo\b/.test(normalized) || (corte && barba)) {
+    const combo = kb.services.find((s) => s.id === 'combo');
+    if (combo) return combo;
   }
   for (const service of kb.services) {
-    const terms = SERVICE_SYNONYMS[service.id] ?? [normalize(service.name)];
-    if (terms.some((t) => new RegExp(`\\b${t}\\b`).test(normalized))) return service;
+    const terms = SYNONYMS[service.id] ?? [normalize(service.name)];
+    if (terms.some((t) => t && new RegExp(`\\b${t}\\b`).test(normalized))) return service;
   }
-  // Serviços editados pelo negócio (fora do demo) casam pelo nome.
   return kb.services.find((s) => normalized.includes(normalize(s.name)));
 }
 
+export function extractContact(raw: string): { customerName?: string; customerPhone?: string } {
+  const phoneMatch = raw.match(/(?:\+?55\s*)?\(?(\d{2})\)?\s*9?\d{4}[- ]?\d{4}/);
+  const customerPhone = phoneMatch ? phoneMatch[0].replace(/\s+/g, ' ').trim() : undefined;
+  const nameMatch = raw.match(/(?:meu nome (?:é|e)|me chamo|sou (?:o|a))\s+([A-Za-zÀ-ÿ]{2,}(?:\s+[A-Za-zÀ-ÿ]{2,}){0,2})/i);
+  let customerName = nameMatch?.[1]?.trim();
+  if (customerName) {
+    customerName = customerName.replace(/\b(e|meu|telefone|celular|quero|para)\b.*$/i, '').trim();
+    customerName = customerName.split(' ').map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+    if (customerName.length < 2) customerName = undefined;
+  }
+  return { customerName, customerPhone };
+}
+
+/** Resolve dia/hora em data concreta: hoje, amanhã, dia da semana ou dd/mm. */
+export function resolveWhen(normalized: string, now = new Date()): { date?: Date; hasDay: boolean; hasTime: boolean } {
+  const timeMatch = normalized.match(/\b([01]?\d|2[0-3])(?::([0-5]\d)|h([0-5]\d)?)\b/);
+  const hour = timeMatch ? Number(timeMatch[1]) : undefined;
+  const minute = timeMatch ? Number(timeMatch[2] ?? timeMatch[3] ?? 0) : 0;
+  const dateMatch = normalized.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  let date: Date | undefined;
+  if (dateMatch) {
+    const year = dateMatch[3] ? Number(dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3]) : now.getFullYear();
+    date = new Date(year, Number(dateMatch[2]) - 1, Number(dateMatch[1]));
+    if (!dateMatch[3] && date < new Date(now.getFullYear(), now.getMonth(), now.getDate())) date.setFullYear(year + 1);
+  } else if (/\bhoje\b/.test(normalized)) {
+    date = new Date(now);
+  } else if (/\bamanha\b/.test(normalized)) {
+    date = new Date(now); date.setDate(date.getDate() + 1);
+  } else {
+    const name = Object.keys(WEEKDAYS).find((d) => new RegExp(`\\b${d}\\b`).test(normalized));
+    if (name) {
+      date = new Date(now);
+      let diff = (WEEKDAYS[name] - now.getDay() + 7) % 7;
+      if (diff === 0) diff = 7; // "sábado" dito no sábado = próximo sábado
+      date.setDate(date.getDate() + diff);
+    }
+  }
+  if (date && hour !== undefined) date.setHours(hour, minute, 0, 0);
+  else if (date) date.setHours(0, 0, 0, 0);
+  return { date, hasDay: Boolean(date), hasTime: hour !== undefined };
+}
+
 export function extractWhen(normalized: string): { day?: string; time?: string; label?: string } {
-  const day = DAYS.find((d) => new RegExp(`\\b${d}\\b`).test(normalized));
-  const match = normalized.match(/\b([01]?\d|2[0-3])(?::([0-5]\d)|h([0-5]\d)?)\b/);
-  const time = match ? `${match[1].padStart(2, '0')}:${match[2] ?? match[3] ?? '00'}` : undefined;
-  const dayLabel = day === 'amanha' ? 'amanhã' : day === 'terca' ? 'terça' : day === 'sabado' ? 'sábado' : day;
-  const label = [dayLabel, time ? `às ${time}` : undefined].filter(Boolean).join(' ') || undefined;
-  return { day, time, label };
-}
-
-function scoreIntents(normalized: string): { intent: Intent; score: number } {
-  let best: Intent = 'desconhecido';
-  let bestScore = 0;
-  (Object.keys(SIGNALS) as (keyof typeof SIGNALS)[]).forEach((intent) => {
-    let score = 0;
-    for (const phrase of SIGNALS[intent]) {
-      if (normalized.includes(phrase)) score += phrase.includes(' ') ? 2 : 1;
-    }
-    // Prioridade operacional: humano/cancelamento/agendamento vencem empates.
-    const priority = intent === 'humano' ? 0.6 : intent === 'cancelamento' ? 0.4 : intent === 'agendamento' ? 0.3 : 0;
-    if (score > 0 && score + priority > bestScore) {
-      bestScore = score + priority;
-      best = intent;
-    }
-  });
-  return { intent: best, score: bestScore };
-}
-
-function confidenceFor(score: number): number {
-  if (score <= 0) return 0.25;
-  return Math.min(0.95, 0.55 + score * 0.15);
-}
-
-const FALLBACK_SOURCE = 'Sem fonte na base — fallback humano';
-
-function fallback(kb: KnowledgeBase, detail?: string): EngineResult {
+  const { date, hasDay, hasTime } = resolveWhen(normalized);
   return {
-    reply:
-      `${detail ? `${detail} ` : ''}Não tenho essa informação na base da ${kb.businessName}, ` +
-      'então prefiro não inventar. Posso transferir você para uma pessoa da equipe — é só confirmar por aqui ou aguardar no painel.',
-    intent: 'desconhecido',
-    confidence: 0.25,
-    source: FALLBACK_SOURCE,
-    handoff: true,
-    pendingAction: { kind: 'transferencia', summary: 'Cliente pediu algo fora da base de conhecimento.' },
+    day: hasDay ? 'dia' : undefined,
+    time: hasTime && date ? formatTime(date) : undefined,
+    label: date && hasTime ? formatDateTime(date) : undefined,
   };
 }
 
-/** Detecta "quanto custa <algo fora da base>" para não inventar preço. */
-function asksUnknownServicePrice(normalized: string): boolean {
-  const m = normalized.match(/(?:quanto custa|quanto e|preco d[oa]|valor d[oa]|custa)\s+(.+)$/);
+function scoreIntent(text: string): { intent: Intent; score: number } {
+  let best: Intent = 'desconhecido'; let bestScore = 0;
+  for (const [intent, phrases] of Object.entries(SIGNALS)) {
+    let score = 0;
+    for (const p of phrases) if (text.includes(p)) score += p.includes(' ') ? 2 : 1;
+    const priority = intent === 'humano' ? .6 : intent === 'remarcacao' ? .5
+      : intent === 'cancelamento' ? .4 : intent === 'agendamento' ? .3 : 0;
+    if (score > 0 && score + priority > bestScore) { bestScore = score + priority; best = intent as Intent; }
+  }
+  return { intent: best, score: bestScore };
+}
+const confidenceFor = (score: number) => score <= 0 ? .25 : Math.min(.96, .55 + score * .15);
+
+function fallback(kb: KnowledgeBase, detail?: string): EngineResult {
+  return {
+    reply: `${detail ? `${detail} ` : ''}Não tenho essa informação na base da ${kb.businessName}, então prefiro não inventar. Transferi você para uma pessoa da equipe — o atendimento automático fica pausado até ela responder.`,
+    intent: 'desconhecido', confidence: .25, source: 'Sem fonte na base — fallback humano', handoff: true,
+    pendingAction: { kind: 'transferencia', summary: 'Cliente pediu algo fora da base de conhecimento.', priority: 'alta' },
+  };
+}
+function asksUnknownServicePrice(text: string): boolean {
+  const m = text.match(/(?:quanto custa|quanto e|preco d[oa]|valor d[oa]|custa)\s+(.+)$/);
   if (!m) return false;
-  const rest = m[1].replace(/\b(o|a|os|as|de|do|da|servico|servicos|voces|ai|por favor)\b/g, ' ').trim();
-  return rest.length > 2;
+  return m[1].replace(/\b(o|a|os|as|de|do|da|servico|servicos|voces|ai|por favor)\b/g, ' ').trim().length > 2;
+}
+function matchFaq(text: string, kb: KnowledgeBase) {
+  let best: { faq: KnowledgeBase['faqs'][number]; hits: number } | undefined;
+  for (const faq of kb.faqs) {
+    const stop = new Set(['voces', 'para', 'como', 'qual', 'quais', 'temos', 'fazem', 'atendem']);
+    const count = (raw: string) => normalize(raw).split(' ').filter((w) => w.length > 3 && !stop.has(w))
+      .filter((t) => new RegExp(`\\b${t}\\b`).test(text)).length;
+    // Palavra-chave basta; só a pergunta exige 2 termos (evita "vocês vendem X?" cair na FAQ de produtos).
+    const questionHits = count(faq.question);
+    const hits = count(faq.keywords) * 2 + (questionHits >= 2 ? questionHits : 0);
+    if (hits >= 2 && (!best || hits > best.hits)) best = { faq, hits };
+  }
+  return best?.faq;
+}
+function ownAppointment(ctx: EngineContext, service?: Service): Appointment | undefined {
+  return (ctx.appointments ?? [])
+    .filter((a) => a.status === 'confirmado' && (!ctx.conversationId || a.conversationId === ctx.conversationId)
+      && (!service || a.serviceId === service.id || a.serviceName === service.name))
+    .sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
 }
 
-export function respond(rawText: string, kb: KnowledgeBase): EngineResult {
+export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext = {}): EngineResult {
+  const now = ctx.now ?? new Date();
   const text = normalize(rawText);
-  if (!text) return fallback(kb, 'Não entendi a mensagem.');
+  const contact = extractContact(rawText);
+  const contactPatch = (contact.customerName || contact.customerPhone) ? contact : undefined;
+  if (!text) return { ...fallback(kb, 'Não entendi a mensagem.'), contactPatch };
 
-  const { intent, score } = scoreIntents(text);
+  const { intent, score } = scoreIntent(text);
   const confidence = confidenceFor(score);
   const service = findService(text, kb);
-  const when = extractWhen(text);
+  const when = resolveWhen(text, now);
+  const appointments = ctx.appointments ?? [];
+
+  // Mensagem só de contato (ex.: resposta ao pedido de nome/telefone).
+  if (intent === 'desconhecido' && contactPatch) {
+    const parts = [contact.customerName, contact.customerPhone].filter(Boolean).join(' · ');
+    return {
+      reply: `Perfeito, anotei: ${parts}. Se quiser, peça um agendamento com serviço, dia e horário.`,
+      intent: 'contato', confidence: .9, source: 'Contato informado pelo cliente', handoff: false, contactPatch,
+    };
+  }
 
   switch (intent) {
     case 'saudacao':
-      return {
-        reply: `Olá! Sou o Lume, atendimento demo da ${kb.businessName}. Posso ajudar com preços, horários, localização, pagamento e pedidos de agendamento (confirmados pela equipe).`,
-        intent, confidence, source: 'Base: apresentação do negócio', handoff: false,
-      };
-
+      return { reply: `Olá! Sou o Lume, atendimento da ${kb.businessName}. Posso ajudar com preços, horários, endereço, pagamento e agendamentos.`, intent, confidence, source: 'Base: apresentação do negócio', handoff: false, contactPatch };
     case 'humano':
       return {
-        reply: 'Claro — vou transferir você para uma pessoa da equipe. A conversa fica marcada como “aguardando humano” no painel.',
-        intent, confidence, source: 'Regra: transferência humana a pedido do cliente', handoff: true,
-        pendingAction: { kind: 'transferencia', summary: 'Cliente pediu atendimento humano.' },
+        reply: 'Claro — transferi você para uma pessoa da equipe. O atendimento automático fica pausado e você pode continuar escrevendo por aqui.',
+        intent, confidence, source: 'Regra: transferência humana a pedido do cliente', handoff: true, contactPatch,
+        pendingAction: { kind: 'transferencia', summary: 'Cliente pediu atendimento humano.', priority: 'alta' },
       };
-
     case 'precos': {
-      if (service) {
-        return {
-          reply: `${service.name}: ${formatBRL(service.priceBRL)} (cerca de ${service.durationMin} min). ${service.description}`,
-          intent, confidence, source: `Base: serviços > ${service.name}`, handoff: false,
-        };
-      }
-      if (asksUnknownServicePrice(text)) {
-        return { ...fallback(kb, 'Esse serviço não está na nossa base de preços.'), intent: 'precos', confidence: 0.4 };
-      }
-      const list = kb.services.map((s) => `• ${s.name}: ${formatBRL(s.priceBRL)}`).join('\n');
-      return {
-        reply: `Estes são os preços cadastrados:\n${list}`,
-        intent, confidence, source: 'Base: serviços (lista completa)', handoff: false,
-      };
+      if (service) return { reply: `${service.name}: ${formatBRL(service.priceBRL)} (cerca de ${service.durationMin} min). ${service.description}`, intent, confidence, source: `Base: serviços > ${service.name}`, handoff: false, contactPatch };
+      if (asksUnknownServicePrice(text)) return { ...fallback(kb, 'Esse serviço não está na nossa base de preços.'), intent: 'precos', confidence: .4, contactPatch };
+      return { reply: `Preços cadastrados:\n${kb.services.map((s) => `• ${s.name}: ${formatBRL(s.priceBRL)} (${s.durationMin} min)`).join('\n')}`, intent, confidence, source: 'Base: serviços (lista completa)', handoff: false, contactPatch };
     }
-
-    case 'horarios': {
-      const list = kb.hours.map((h) => `• ${h.day}: ${h.label}`).join('\n');
-      return {
-        reply: `Horários de funcionamento:\n${list}`,
-        intent, confidence, source: 'Base: horários de funcionamento', handoff: false,
-      };
-    }
-
+    case 'horarios':
+      return { reply: `Horários de funcionamento:\n${formatHours(kb.hours)}`, intent, confidence, source: 'Base: horários por dia da semana', handoff: false, contactPatch };
     case 'localizacao':
-      return {
-        reply: `Estamos em ${kb.address}. ${kb.reference}`,
-        intent, confidence, source: 'Base: endereço', handoff: false,
-      };
-
+      return { reply: `Estamos em ${kb.address}. ${kb.reference}`, intent, confidence, source: 'Base: endereço', handoff: false, contactPatch };
     case 'pagamento':
-      return {
-        reply: `Aceitamos: ${kb.paymentMethods.join(', ')}.`,
-        intent, confidence, source: 'Base: formas de pagamento', handoff: false,
-      };
+      return { reply: `Aceitamos: ${kb.paymentMethods.join(', ')}.`, intent, confidence, source: 'Base: formas de pagamento', handoff: false, contactPatch };
 
     case 'agendamento': {
-      if (!service || !when.day || !when.time) {
-        const missing = [
-          !service ? 'qual serviço' : null,
-          !when.day ? 'qual dia' : null,
-          !when.time ? 'qual horário' : null,
-        ].filter(Boolean).join(', ');
-        const options = kb.services.map((s) => s.name).join(', ');
+      if (!service || !when.hasDay || !when.hasTime || !when.date) {
+        const missing = [!service && 'qual serviço', !when.hasDay && 'qual dia', !when.hasTime && 'qual horário'].filter(Boolean).join(', ');
+        let extra = '';
+        if (service) {
+          const slots = findAvailableSlots(kb, service, appointments, now, now, 4);
+          if (slots.length) extra = `\nPróximos horários livres para ${service.name}: ${slots.map(formatDateTime).join(' · ')}.`;
+        }
         return {
-          reply: `Posso registrar o pedido de agendamento. Ainda preciso saber: ${missing}. Serviços cadastrados: ${options}. Exemplo: “quero agendar corte amanhã às 14h”.`,
-          intent, confidence, source: 'Base: serviços + política de agendamento', handoff: false,
+          reply: `Posso registrar o pedido. Ainda preciso saber: ${missing}. Serviços: ${kb.services.map((s) => s.name).join(', ')}.${extra}\nExemplo: “quero agendar corte amanhã às 14h”.`,
+          intent, confidence, source: 'Base: serviços + agenda de disponibilidade', handoff: false, contactPatch,
         };
       }
+      const check = checkSlot(kb, service, when.date, appointments, now);
+      if (!check.ok) {
+        const slots = findAvailableSlots(kb, service, appointments, when.date, now, 4);
+        return {
+          reply: `Não consigo registrar ${service.name} em ${formatDateTime(when.date)}: ${check.reason}.${slots.length ? `\nHorários livres próximos: ${slots.map(formatDateTime).join(' · ')}.` : ''}`,
+          intent, confidence: .92, source: 'Agenda: disponibilidade e conflitos', handoff: false, contactPatch,
+        };
+      }
+      const needsContact = !(ctx.customerName || contact.customerName) || !(ctx.customerPhone || contact.customerPhone);
       return {
-        reply:
-          `Pedido registrado: ${service.name} ${when.label}. Importante: ainda NÃO está confirmado — ` +
-          'a equipe precisa aprovar no painel. Você recebe a confirmação aqui assim que aprovarem.',
-        intent, confidence, source: `Base: serviços > ${service.name} + política de agendamento`, handoff: false,
+        reply: `Pedido registrado: ${service.name}, ${formatDateTime(when.date)} (${formatBRL(service.priceBRL)}, ${service.durationMin} min). Ainda NÃO está confirmado — a equipe aprova no painel e você recebe a confirmação aqui.${needsContact ? '\nPara facilitar, me diga seu nome e telefone (ex.: “meu nome é Ana, 11 99999-0000”).' : ''}`,
+        intent, confidence, source: `Base: serviços > ${service.name} + agenda`, handoff: false, contactPatch,
         pendingAction: {
-          kind: 'agendamento',
-          summary: `${service.name} ${when.label}`,
-          serviceId: service.id,
-          whenLabel: when.label,
+          kind: 'agendamento', priority: 'media', serviceId: service.id,
+          summary: `${service.name} · ${formatDateTime(when.date)}`,
+          startsAt: when.date.toISOString(), whenLabel: formatDateTime(when.date),
         },
       };
     }
 
     case 'cancelamento': {
-      const detail = [service?.name, when.label].filter(Boolean).join(' ');
+      const appt = ownAppointment(ctx, service);
+      const detail = appt ? `${appt.serviceName} · ${appt.whenLabel}` : [service?.name, when.date && when.hasTime ? formatDateTime(when.date) : undefined].filter(Boolean).join(' · ');
       return {
-        reply:
-          `Pedido de cancelamento registrado${detail ? ` (${detail})` : ''}. Ele só vale após confirmação da equipe. ${kb.cancellationPolicy}`,
-        intent, confidence, source: 'Base: política de cancelamento', handoff: false,
+        reply: `Pedido de cancelamento registrado${detail ? ` (${detail})` : ''}. Só vale após confirmação da equipe. ${kb.cancellationPolicy}`,
+        intent, confidence, source: 'Base: política de cancelamento + agenda', handoff: false, contactPatch,
         pendingAction: {
-          kind: 'cancelamento',
+          kind: 'cancelamento', priority: 'alta', serviceId: service?.id, appointmentId: appt?.id,
           summary: detail ? `Cancelar: ${detail}` : 'Cancelar agendamento (detalhes a confirmar)',
-          serviceId: service?.id,
-          whenLabel: when.label,
+          whenLabel: appt?.whenLabel,
         },
       };
     }
 
-    default:
-      return fallback(kb);
+    case 'remarcacao': {
+      const appt = ownAppointment(ctx, service);
+      const svc = service ?? kb.services.find((s) => s.id === appt?.serviceId);
+      if (!when.hasDay || !when.hasTime || !when.date) {
+        return {
+          reply: `Posso pedir a remarcação${appt ? ` de ${appt.serviceName} (${appt.whenLabel})` : ''}. Para qual dia e horário? Exemplo: “remarcar para sábado às 10h”.`,
+          intent, confidence, source: 'Agenda: remarcação', handoff: false, contactPatch,
+        };
+      }
+      if (svc) {
+        const check = checkSlot(kb, svc, when.date, appointments, now, appt?.id);
+        if (!check.ok) {
+          const slots = findAvailableSlots(kb, svc, appointments, when.date, now, 4);
+          return {
+            reply: `Não dá para remarcar para ${formatDateTime(when.date)}: ${check.reason}.${slots.length ? `\nLivres próximos: ${slots.map(formatDateTime).join(' · ')}.` : ''}`,
+            intent, confidence: .92, source: 'Agenda: disponibilidade e conflitos', handoff: false, contactPatch,
+          };
+        }
+      }
+      return {
+        reply: `Pedido de remarcação registrado${appt ? ` (${appt.serviceName}: ${appt.whenLabel} → ${formatDateTime(when.date)})` : ` para ${formatDateTime(when.date)}`}. Só vale após aprovação da equipe.`,
+        intent, confidence, source: 'Agenda: remarcação com aprovação', handoff: false, contactPatch,
+        pendingAction: {
+          kind: 'remarcacao', priority: 'alta', serviceId: svc?.id, appointmentId: appt?.id,
+          summary: `Remarcar${appt ? ` ${appt.serviceName}` : ''} para ${formatDateTime(when.date)}`,
+          startsAt: when.date.toISOString(), whenLabel: formatDateTime(when.date),
+        },
+      };
+    }
+
+    default: {
+      const faq = matchFaq(text, kb);
+      if (faq) return { reply: faq.answer, intent: 'faq', confidence: .88, source: `Base: FAQ > ${faq.question}`, handoff: false, contactPatch };
+      return { ...fallback(kb), contactPatch };
+    }
   }
 }
