@@ -40,15 +40,15 @@ const legacyV1 = {
   }],
 };
 
-test('seed v2 válido, com pendência e auditoria', () => {
+test('seed v3 válido, com pendência e auditoria', () => {
   const s = seedState();
-  assert.equal(s.version, 2); assert.equal(parseState(JSON.stringify(s))?.version, 2);
+  assert.equal(s.version, 3); assert.equal(parseState(JSON.stringify(s))?.version, 3);
   assert.equal(s.actions.filter((a) => a.status === 'pendente').length, 1);
   assert.ok(s.audit.length >= 1); assert.equal(s.kb.hours.length, 7);
 });
 test('migração v1 preserva conversa, ação, agendamento e edições da base', () => {
   const migrated = parseState(JSON.stringify(legacyV1));
-  assert.ok(migrated); assert.equal(migrated.version, 2);
+  assert.ok(migrated); assert.equal(migrated.version, 3);
   assert.equal(migrated.conversations[0].messages[0].text, 'Oi');
   assert.equal(migrated.actions[0].priority, 'media');
   assert.equal(migrated.actions[0].originalMessage, 'Oi');
@@ -60,11 +60,11 @@ test('migração v1 preserva conversa, ação, agendamento e edições da base',
   assert.ok(migrated.kb.faqs.length > 0 && migrated.kb.quickReplies.length > 0);
   assert.match(migrated.audit[0].summary, /migrados/);
 });
-test('load lê chave legada e save grava v2', () => {
+test('load lê chave legada e save grava v3', () => {
   const storage = memoryStorage();
   storage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(legacyV1));
   const loaded = loadState(storage);
-  assert.equal(loaded.version, 2);
+  assert.equal(loaded.version, 3);
   saveState(storage, loaded);
   assert.ok(storage.getItem(STORAGE_KEY));
   assert.equal(loadState(storage).conversations.length, 1);
@@ -75,7 +75,7 @@ test('corrompido/inválido volta ao seed; exportar e apagar', () => {
   assert.equal(parseState(JSON.stringify({ ...legacyV1, kb: { businessName: 3 } })), null);
   const storage = memoryStorage(); const s = seedState();
   saveState(storage, s); storage.setItem(LEGACY_STORAGE_KEY, '{}');
-  assert.equal(JSON.parse(exportState(s)).version, 2);
+  assert.equal(JSON.parse(exportState(s)).version, 3);
   clearState(storage);
   assert.equal(storage.getItem(STORAGE_KEY), null);
   assert.equal(storage.getItem(LEGACY_STORAGE_KEY), null);
@@ -133,4 +133,19 @@ test('conversa órfã aguardando humano ganha transferência pendente ao carrega
   assert.equal(parsed.conversations[0].messages[1].text, 'Corte custa R$ 45,00.');
   const reparsed = parseState(JSON.stringify(parsed));
   assert.equal(reparsed?.actions.filter((a) => a.kind === 'transferencia' && a.status === 'pendente').length, 1);
+});
+
+test('migração v2 cria perfil sem consentimento e não ativa memória', () => {
+  const v2 = structuredClone(seedState()) as unknown as Record<string, unknown>;
+  v2.version = 2; delete v2.profiles; delete v2.suggestions;
+  const convs = v2.conversations as Record<string, unknown>[];
+  convs[0].customerName = 'Ana Souza'; convs[0].customerPhone = '11 99999-0000';
+  const migrated = parseState(JSON.stringify(v2));
+  assert.ok(migrated); assert.equal(migrated.version, 3);
+  const profile = migrated.profiles.find((p) => p.name === 'Ana Souza');
+  assert.ok(profile); assert.equal(profile.consent, 'desconhecido');
+  assert.deepEqual(profile.preferences, {});
+  assert.equal(migrated.conversations[0].profileId, profile.id);
+  assert.match(migrated.conversations[0].summary ?? '', /mensagem/);
+  assert.ok(migrated.audit.some((e) => e.type === 'migracao_v2_v3'));
 });

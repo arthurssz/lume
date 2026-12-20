@@ -50,3 +50,15 @@ test('preço com espaço e fila humana explicada na UI', () => {
   assert.match(app, /waitingConversations.*conversa\(s\).*pendingTransfers.*ação\(ões\)/s);
   assert.match(app, /Fila humana reconciliada/);
 });
+
+test('Etapa 3: memória, feedback e qualidade acessíveis na UI', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  for (const marker of ['Privacidade e memória', 'Pode lembrar', 'Não quero memória',
+    'Apagar minha memória', 'Avaliar resposta do Lume', 'aria-pressed={m.feedback',
+    'Memória de clientes', 'Qualidade do agente', 'Sugestões de aprendizado',
+    'Aprovar e adicionar à FAQ', 'acerto na suíte', 'Resumo:']) {
+    assert.ok(app.includes(marker), marker);
+  }
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.feedback button\{[^}]*min-height:44px/);
+});

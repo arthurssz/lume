@@ -1,10 +1,12 @@
 import { extractContact } from './engine.ts';
 import { DEMO_KB, defaultHours, normalizeBRLText, validateKnowledgeBase } from './knowledge.ts';
 import { addMinutes, formatDateTime } from './schedule.ts';
-import type { Appointment, AuditEvent, Conversation, KnowledgeBase, LumeState, PendingAction } from './types.ts';
+import { nameKey, phoneKey, summarizeConversation, summarizeProfile } from './memory.ts';
+import type { Appointment, AuditEvent, Conversation, CustomerProfile, KnowledgeBase, LearningSuggestion, LumeState, PendingAction } from './types.ts';
 
-export const STORAGE_KEY = 'lume:v2';
-export const LEGACY_STORAGE_KEY = 'lume:v1';
+export const STORAGE_KEY = 'lume:v3';
+export const LEGACY_STORAGE_KEY = 'lume:v2';
+export const OLDEST_STORAGE_KEY = 'lume:v1';
 
 export function uid(): string {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -20,7 +22,7 @@ export function auditEvent(
 export function seedState(): LumeState {
   const at = now(); const mainId = uid(); const otherId = uid();
   return {
-    version: 2, kb: structuredClone(DEMO_KB), activeConversationId: mainId,
+    version: 3, kb: structuredClone(DEMO_KB), activeConversationId: mainId,
     conversations: [
       {
         id: mainId, customerLabel: 'Você (cliente)', status: 'com_lume', createdAt: at, updatedAt: at,
@@ -50,6 +52,19 @@ export function seedState(): LumeState {
     }],
     appointments: [],
     audit: [auditEvent('sistema', 'demo_iniciada', 'Demo local iniciada com dados fictícios.')],
+    profiles: [{
+      id: 'perfil-demo-marina', name: 'Marina Exemplo', phone: '11 90000-0000',
+      phoneKey: phoneKey('11 90000-0000'), nameKey: nameKey('Marina Exemplo'),
+      consent: 'concedido', preferences: { serviceId: 'combo', professional: 'Bia', weekday: 6, time: '10:00' },
+      summary: 'Perfil fictício com memória autorizada para demonstrar retorno reconhecido.',
+      conversationIds: [], createdAt: at, updatedAt: at, lastSeenAt: at,
+    }],
+    suggestions: [{
+      id: 'sugestao-demo-coloracao', kind: 'faq', question: 'Vocês fazem coloração? Quanto custa?',
+      proposedAnswer: 'Resposta a definir pela equipe antes de aprovar.', keywords: 'coloracao pintar cabelo tinta',
+      reason: 'Pergunta fora da base (fallback humano).', status: 'pendente',
+      sourceConversationId: otherId, createdAt: at,
+    }],
   };
 }
 
@@ -80,6 +95,7 @@ function sanitizeKb(raw: unknown): KnowledgeBase | null {
     faqs: Array.isArray(raw.faqs) ? raw.faqs.filter(isRecord).map((f, i) => ({
       id: str(f.id, `faq-${i + 1}`), question: str(f.question), answer: str(f.answer), keywords: str(f.keywords),
     })) : structuredClone(DEMO_KB.faqs),
+    professionals: Array.isArray(raw.professionals) ? raw.professionals.filter((x): x is string => typeof x === 'string') : [...DEMO_KB.professionals],
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.filter(isRecord).map((q, i) => ({
       id: str(q.id, `qr-${i + 1}`), label: str(q.label), text: str(q.text),
     })) : structuredClone(DEMO_KB.quickReplies),
@@ -120,6 +136,8 @@ function sanitizeConversations(raw: unknown): Conversation[] | null {
       intent: typeof m.intent === 'string' ? m.intent as Conversation['messages'][number]['intent'] : undefined,
       confidence: typeof m.confidence === 'number' ? m.confidence : undefined,
       source: typeof m.source === 'string' ? m.source : undefined,
+      feedback: (m.feedback === 'util' || m.feedback === 'nao_util' ? m.feedback : undefined) as 'util' | 'nao_util' | undefined,
+      feedbackAt: typeof m.feedbackAt === 'string' ? m.feedbackAt : undefined,
     }));
     const fromMessages = messages.filter((m) => m.role === 'cliente')
       .reduce<{ customerName?: string; customerPhone?: string }>((acc, m) => {
@@ -132,6 +150,8 @@ function sanitizeConversations(raw: unknown): Conversation[] | null {
       customerName: typeof c.customerName === 'string' ? c.customerName : fromMessages.customerName,
       customerPhone: typeof c.customerPhone === 'string' ? c.customerPhone : fromMessages.customerPhone,
       status: (['com_lume', 'aguardando_humano', 'com_humano'].includes(str(c.status)) ? c.status : 'com_lume') as Conversation['status'],
+      profileId: typeof c.profileId === 'string' ? c.profileId : undefined,
+      summary: typeof c.summary === 'string' ? c.summary : undefined,
       messages, createdAt: str(c.createdAt, str(c.updatedAt, now())), updatedAt: str(c.updatedAt, now()),
     });
   }
@@ -231,7 +251,7 @@ export function parseState(raw: string | null): LumeState | null {
   if (!raw) return null;
   try {
     const data: unknown = JSON.parse(raw);
-    if (!isRecord(data) || (data.version !== 1 && data.version !== 2)) return null;
+    if (!isRecord(data) || (data.version !== 1 && data.version !== 2 && data.version !== 3)) return null;
     const kb = sanitizeKb(data.kb);
     const conversations = sanitizeConversations(data.conversations);
     if (!kb || !conversations || !Array.isArray(data.actions) || !Array.isArray(data.appointments)) return null;
@@ -268,7 +288,9 @@ export function parseState(raw: string | null): LumeState | null {
         }))
       : [];
     if (data.version === 1) {
-      audit.unshift(auditEvent('sistema', 'migracao_v1_v2', 'Dados da Etapa 1 migrados para a Etapa 2 sem perda de conversas.'));
+      audit.unshift(auditEvent('sistema', 'migracao_v1_v3', 'Dados da Etapa 1 migrados para a Etapa 3 sem perda de conversas.'));
+    } else if (data.version === 2) {
+      audit.unshift(auditEvent('sistema', 'migracao_v2_v3', 'Dados da Etapa 2 migrados para a Etapa 3; memória antiga sem consentimento registrado não foi ativada.'));
     }
     // Reconcilia a fila humana: conversa aguardando sem transferência pendente
     // (órfã de legado/divergência) ganha ação exposta em Pendências.
@@ -285,14 +307,63 @@ export function parseState(raw: string | null): LumeState | null {
         customerName: conv.customerName, customerPhone: conv.customerPhone,
         createdAt: conv.updatedAt,
       });
-      audit.splice(data.version === 1 ? 1 : 0, 0, auditEvent('sistema', 'reconciliacao_fila_humana',
+      audit.splice(data.version === 3 ? 0 : 1, 0, auditEvent('sistema', 'reconciliacao_fila_humana',
         'Conversa aguardando humano ganhou ação de transferência pendente.', conv.id));
     }
+    let profiles: CustomerProfile[] = Array.isArray(data.profiles)
+      ? data.profiles.filter(isRecord).filter((x) => typeof x.id === 'string').map((x) => {
+          const prefs = isRecord(x.preferences) ? x.preferences : {};
+          const name = typeof x.name === 'string' ? x.name : undefined;
+          const phone = typeof x.phone === 'string' ? x.phone : undefined;
+          return {
+            id: str(x.id), name, phone, phoneKey: phoneKey(phone), nameKey: nameKey(name),
+            consent: (['concedido', 'recusado'].includes(str(x.consent)) ? x.consent : 'desconhecido') as CustomerProfile['consent'],
+            preferences: {
+              serviceId: typeof prefs.serviceId === 'string' ? prefs.serviceId : undefined,
+              professional: typeof prefs.professional === 'string' ? prefs.professional : undefined,
+              weekday: typeof prefs.weekday === 'number' && prefs.weekday >= 0 && prefs.weekday <= 6 ? prefs.weekday : undefined,
+              time: typeof prefs.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(prefs.time) ? prefs.time : undefined,
+            },
+            summary: str(x.summary),
+            conversationIds: Array.isArray(x.conversationIds) ? x.conversationIds.filter((v): v is string => typeof v === 'string') : [],
+            createdAt: str(x.createdAt, now()), updatedAt: str(x.updatedAt, now()), lastSeenAt: str(x.lastSeenAt, str(x.updatedAt, now())),
+          };
+        }) : [];
+    if (data.version !== 3) {
+      // Legado vira perfil apenas como registro, com consentimento desconhecido:
+      // não reconhece nem personaliza até o cliente autorizar.
+      for (const conv of conversations) {
+        const pk = phoneKey(conv.customerPhone); const nk = nameKey(conv.customerName);
+        if (!pk && !nk) continue;
+        let profile = profiles.find((x) => (pk && x.phoneKey === pk) || (!pk && x.nameKey === nk));
+        if (!profile) {
+          profile = {
+            id: `perfil-migrado-${pk ?? nk}`, name: conv.customerName, phone: conv.customerPhone,
+            phoneKey: pk, nameKey: nk, consent: 'desconhecido', preferences: {}, summary: '',
+            conversationIds: [], createdAt: conv.createdAt, updatedAt: conv.updatedAt, lastSeenAt: conv.updatedAt,
+          };
+          profiles.push(profile);
+        }
+        if (!profile.conversationIds.includes(conv.id)) profile.conversationIds.push(conv.id);
+        conv.profileId = profile.id;
+      }
+    }
+    for (const conv of conversations) conv.summary = summarizeConversation(conv, appointments);
+    for (const profile of profiles) profile.summary = summarizeProfile(profile, conversations, appointments, kb);
+    const suggestions: LearningSuggestion[] = Array.isArray(data.suggestions)
+      ? data.suggestions.filter(isRecord).filter((x) => typeof x.id === 'string' && typeof x.question === 'string').map((x) => ({
+          id: str(x.id), kind: x.kind === 'base' ? 'base' : 'faq', question: str(x.question),
+          proposedAnswer: str(x.proposedAnswer), keywords: str(x.keywords), reason: str(x.reason, 'Sugestão de aprendizado'),
+          status: (['aprovada', 'recusada'].includes(str(x.status)) ? x.status : 'pendente') as LearningSuggestion['status'],
+          sourceConversationId: typeof x.sourceConversationId === 'string' ? x.sourceConversationId : undefined,
+          sourceMessageId: typeof x.sourceMessageId === 'string' ? x.sourceMessageId : undefined,
+          createdAt: str(x.createdAt, now()), decidedAt: typeof x.decidedAt === 'string' ? x.decidedAt : undefined,
+        })) : [];
     const activeConversationId = conversations.some((c) => c.id === data.activeConversationId)
       ? str(data.activeConversationId) : conversations[0].id;
     return {
-      version: 2, kb, conversations, activeConversationId,
-      actions, appointments, audit,
+      version: 3, kb, conversations, activeConversationId,
+      actions, appointments, audit, profiles, suggestions,
     };
   } catch { return null; }
 }
@@ -300,6 +371,7 @@ export function parseState(raw: string | null): LumeState | null {
 export function loadState(storage: Pick<Storage, 'getItem'>): LumeState {
   return parseState(storage.getItem(STORAGE_KEY))
     ?? parseState(storage.getItem(LEGACY_STORAGE_KEY))
+    ?? parseState(storage.getItem(OLDEST_STORAGE_KEY))
     ?? seedState();
 }
 export function saveState(storage: Pick<Storage, 'setItem'>, state: LumeState): void {
@@ -311,4 +383,5 @@ export function exportState(state: LumeState): string {
 export function clearState(storage: Pick<Storage, 'removeItem'>): void {
   storage.removeItem(STORAGE_KEY);
   storage.removeItem(LEGACY_STORAGE_KEY);
+  storage.removeItem(OLDEST_STORAGE_KEY);
 }

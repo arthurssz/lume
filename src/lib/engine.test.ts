@@ -95,7 +95,7 @@ test('preço BRL e validação da base', () => {
 });
 test('métricas resumem operação', () => {
   const metrics = computeMetrics({
-    version: 2, kb: DEMO_KB, activeConversationId: 'c1',
+    version: 3, kb: DEMO_KB, profiles: [], suggestions: [], activeConversationId: 'c1',
     conversations: [{ id: 'c1', customerLabel: 'Ana', status: 'aguardando_humano', createdAt: '', updatedAt: '',
       messages: [{ id: 'm1', role: 'lume', text: 'oi', at: '', intent: 'saudacao', confidence: .9 }] }],
     actions: [{ id: 'a', conversationId: 'c1', kind: 'transferencia', status: 'pendente', priority: 'alta', summary: '', originalMessage: '', createdAt: '' }],
@@ -107,7 +107,7 @@ test('métricas resumem operação', () => {
 
 test('métricas: fila humana consistente e assumir não conta como aprovação', () => {
   const base = {
-    version: 2 as const, kb: DEMO_KB, activeConversationId: 'c1', appointments: [], audit: [],
+    version: 3 as const, kb: DEMO_KB, profiles: [], suggestions: [], activeConversationId: 'c1', appointments: [], audit: [],
     conversations: [
       { id: 'c1', customerLabel: 'Ana', status: 'com_humano' as const, createdAt: '', updatedAt: '', messages: [] },
       { id: 'c2', customerLabel: 'Bia', status: 'aguardando_humano' as const, createdAt: '', updatedAt: '', messages: [] },
@@ -129,7 +129,7 @@ test('métricas: fila humana consistente e assumir não conta como aprovação',
 
 test('métricas: valor agendado usa preço atual do serviço', () => {
   const m = computeMetrics({
-    version: 2, kb: DEMO_KB, activeConversationId: 'c1', conversations: [], actions: [], audit: [],
+    version: 3, kb: DEMO_KB, profiles: [], suggestions: [], activeConversationId: 'c1', conversations: [], actions: [], audit: [],
     appointments: [
       { id: 'a1', conversationId: 'c1', serviceId: 'corte', serviceName: 'Corte', whenLabel: '', status: 'confirmado', createdAt: '', updatedAt: '' },
       { id: 'a2', conversationId: 'c1', serviceId: 'barba', serviceName: 'Barba', whenLabel: '', status: 'cancelado', createdAt: '', updatedAt: '' },

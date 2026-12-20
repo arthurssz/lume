@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { respond } from './lib/engine.ts';
+import { extractContact, normalize, respond } from './lib/engine.ts';
 import { formatBRL, parseBRL, validateKnowledgeBase } from './lib/knowledge.ts';
 import { computeMetrics } from './lib/metrics.ts';
+import { deleteProfileMemory, findProfile, makeSuggestion, maskPhone, summarizeConversation, summarizeProfile, upsertProfile } from './lib/memory.ts';
+import { computeQuality, runEvaluation } from './lib/quality.ts';
 import { checkSlot, formatDateTime, representativeSlots, slotsForDay } from './lib/schedule.ts';
 import { auditEvent, clearState, exportState, loadState, saveState, seedState, uid } from './lib/store.ts';
-import type { Appointment, Conversation, KnowledgeBase, LumeState, Message, PendingAction } from './lib/types.ts';
+import type { Appointment, Conversation, CustomerProfile, KnowledgeBase, LearningSuggestion, LumeState, Message, PendingAction } from './lib/types.ts';
 
 type View = 'cliente' | 'negocio';
 const SUGGESTIONS = [
   'Quanto custa o corte?', 'Tem horário livre amanhã?', 'Que horas abre no sábado?',
   'Onde fica?', 'Tem estacionamento?', 'Quero agendar corte amanhã às 14h',
-  'Quero falar com um atendente',
+  'Quero falar com um atendente', 'Prefiro combo com a Bia no sábado às 10h',
 ];
 const STATUS_LABEL: Record<string, string> = {
   com_lume: 'Lume atendendo', aguardando_humano: 'Aguardando humano', com_humano: 'Equipe atendendo',
@@ -18,7 +20,7 @@ const STATUS_LABEL: Record<string, string> = {
 const INTENT_LABEL: Record<string, string> = {
   saudacao: 'Saudação', precos: 'Preços', horarios: 'Horários', agendamento: 'Agendamento',
   cancelamento: 'Cancelamento', remarcacao: 'Remarcação', localizacao: 'Localização',
-  pagamento: 'Pagamento', faq: 'FAQ', contato: 'Contato', humano: 'Humano', desconhecido: 'Desconhecido',
+  pagamento: 'Pagamento', faq: 'FAQ', contato: 'Contato', humano: 'Humano', memoria: 'Memória', preferencia: 'Preferência', desconhecido: 'Desconhecido',
 };
 const KIND_LABEL: Record<string, string> = {
   agendamento: 'Agendamento', cancelamento: 'Cancelamento', remarcacao: 'Remarcação', transferencia: 'Transferência humana',
@@ -67,6 +69,7 @@ export default function App() {
   const [intentFilter, setIntentFilter] = useState('todas');
   const [reschedule, setReschedule] = useState<Record<string, string>>({});
   const [kbEpoch, setKbEpoch] = useState(0);
+  const [suggestionDrafts, setSuggestionDrafts] = useState<Record<string, { answer: string; keywords: string }>>({});
   const chatRef = useRef<HTMLDivElement>(null);
   const humanRef = useRef<HTMLTextAreaElement>(null);
 
@@ -81,6 +84,9 @@ export default function App() {
   const pending = useMemo(() => state.actions.filter((a) => a.status === 'pendente')
     .sort((a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] || a.createdAt.localeCompare(b.createdAt)), [state.actions]);
   const metrics = useMemo(() => computeMetrics(state), [state]);
+  const quality = useMemo(() => computeQuality(state), [state]);
+  const evaluation = useMemo(() => runEvaluation(state.kb), [state.kb]);
+  const activeProfile = state.profiles.find((p) => p.id === active.profileId) ?? findProfile(state.profiles, active.customerName, active.customerPhone);
   const paused = active.status !== 'com_lume';
 
   useEffect(() => {
@@ -100,7 +106,8 @@ export default function App() {
     const conv = active;
     const customerMsg: Message = { id: uid(), role: 'cliente', text: clean, at };
 
-    if (conv.status !== 'com_lume') {
+    const isPrivacyCommand = /pode lembrar|lembrar de mim|nao quero memoria|apaga.*memoria|apagar.*memoria|esquece de mim|sem memoria/.test(normalize(clean));
+    if (conv.status !== 'com_lume' && !isPrivacyCommand) {
       setState((prev) => ({
         ...prev,
         audit: appendAudit(prev, [auditEvent('cliente', 'mensagem_para_humano', `Mensagem recebida com agente pausado: “${clean.slice(0, 80)}”`, conv.id)]),
@@ -111,9 +118,13 @@ export default function App() {
       return;
     }
 
+    const incomingContact = extractContact(clean);
+    const matchedProfile = findProfile(state.profiles,
+      incomingContact.customerName ?? conv.customerName, incomingContact.customerPhone ?? conv.customerPhone);
     const result = respond(clean, state.kb, {
       appointments: state.appointments, conversationId: conv.id,
       customerName: conv.customerName, customerPhone: conv.customerPhone,
+      profile: matchedProfile,
     });
     setState((prev) => ({
       ...prev,
@@ -137,25 +148,56 @@ export default function App() {
         whenLabel: result.pendingAction.whenLabel, customerName: name, customerPhone: phone,
         createdAt: replyAt,
       } : undefined;
-      setState((prev) => ({
-        ...prev,
-        actions: [
-          ...(action ? [action] : []),
-          ...prev.actions.map((a) => a.conversationId === conv.id && a.status === 'pendente'
-            ? { ...a, customerName: name ?? a.customerName, customerPhone: phone ?? a.customerPhone } : a),
-        ],
-        audit: appendAudit(prev, [
-          auditEvent('lume', `resposta_${result.intent}`, `Lume respondeu (${INTENT_LABEL[result.intent]}, ${Math.round(result.confidence * 100)}%): ${result.source}`, conv.id),
-          ...(action ? [auditEvent('lume', 'acao_criada', `${KIND_LABEL[action.kind]} pendente: ${action.summary}`, conv.id)] : []),
-        ]),
-        conversations: prev.conversations.map((c) => c.id === conv.id ? {
-          ...c,
-          customerName: name, customerPhone: phone,
+      setState((prev) => {
+        let profiles = prev.profiles;
+        let conversations = prev.conversations.map((c) => c.id === conv.id ? {
+          ...c, customerName: name, customerPhone: phone,
           customerLabel: name ?? c.customerLabel,
-          status: result.handoff ? 'aguardando_humano' : c.status,
+          status: result.handoff ? 'aguardando_humano' as const : c.status,
           messages: [...c.messages, reply], updatedAt: replyAt,
-        } : c),
-      }));
+        } : c);
+        const currentProfile = findProfile(profiles, name, phone)
+          ?? profiles.find((x) => x.id === conv.profileId);
+        let profileId: string | undefined = currentProfile?.id;
+        if (result.memoryAction === 'apagar') {
+          const deleted = deleteProfileMemory(profiles, conversations, currentProfile?.id);
+          profiles = deleted.profiles; conversations = deleted.conversations; profileId = undefined;
+        } else if (result.memoryAction === 'recusar' || result.memoryAction === 'conceder'
+          || (result.preferencePatch && currentProfile?.consent === 'concedido')) {
+          const upserted = upsertProfile(profiles, {
+            name, phone, conversationId: conv.id,
+            consent: result.memoryAction === 'recusar' ? 'recusado'
+              : result.memoryAction === 'conceder' ? 'concedido' : undefined,
+            preferences: result.preferencePatch,
+          }, uid(), replyAt);
+          profiles = upserted.profiles; profileId = upserted.profile?.id;
+        }
+        conversations = conversations.map((c) => c.id === conv.id
+          ? { ...c, profileId, summary: summarizeConversation({ ...c, profileId }, prev.appointments) } : c);
+        profiles = profiles.map((x) => ({ ...x, summary: summarizeProfile(x, conversations, prev.appointments, prev.kb) }));
+        const learned = result.learningSuggestion
+          ? makeSuggestion({ ...result.learningSuggestion, sourceConversationId: conv.id, sourceMessageId: reply.id },
+              prev.suggestions, uid(), replyAt)
+          : { suggestions: prev.suggestions, suggestion: undefined, duplicate: false };
+        return {
+          ...prev, profiles, conversations, suggestions: learned.suggestions,
+          actions: [
+            ...(action ? [action] : []),
+            ...prev.actions.map((a) => a.conversationId === conv.id && a.status === 'pendente'
+              ? { ...a, customerName: name ?? a.customerName, customerPhone: phone ?? a.customerPhone } : a),
+          ],
+          audit: appendAudit(prev, [
+            auditEvent('lume', `resposta_${result.intent}`, `Lume respondeu (${INTENT_LABEL[result.intent]}, ${Math.round(result.confidence * 100)}%): ${result.source}`, conv.id),
+            ...(action ? [auditEvent('lume', 'acao_criada', `${KIND_LABEL[action.kind]} pendente: ${action.summary}`, conv.id)] : []),
+            ...(result.memoryAction ? [auditEvent('cliente', `memoria_${result.memoryAction}`,
+              result.memoryAction === 'apagar' ? 'Cliente pediu exclusão da memória local.'
+                : result.memoryAction === 'recusar' ? 'Cliente recusou memória (opt-out).'
+                : 'Cliente autorizou memória local.', conv.id)] : []),
+            ...(learned.suggestion ? [auditEvent('sistema', 'sugestao_aprendizado',
+              `Sugestão de FAQ aguardando aprovação: “${learned.suggestion.question}”`, conv.id)] : []),
+          ]),
+        };
+      });
       setTyping(false);
     }, 650);
   }
@@ -317,6 +359,79 @@ export default function App() {
     showNotice('Agendamento remarcado e cliente avisado.');
   }
 
+
+  function giveFeedback(message: Message, feedback: 'util' | 'nao_util') {
+    const at = new Date().toISOString(); const conv = active;
+    const idx = conv.messages.findIndex((m) => m.id === message.id);
+    const question = [...conv.messages.slice(0, idx)].reverse().find((m) => m.role === 'cliente')?.text ?? '';
+    setState((prev) => {
+      const learned = feedback === 'nao_util' && question
+        ? makeSuggestion({
+            question, proposedAnswer: message.text,
+            reason: 'Cliente marcou a resposta como não útil; revisar antes de aprovar.',
+            sourceConversationId: conv.id, sourceMessageId: message.id,
+          }, prev.suggestions, uid(), at)
+        : { suggestions: prev.suggestions, suggestion: undefined, duplicate: false };
+      return {
+        ...prev, suggestions: learned.suggestions,
+        audit: appendAudit(prev, [
+          auditEvent('cliente', `feedback_${feedback}`, `Resposta marcada como ${feedback === 'util' ? 'útil' : 'não útil'}.`, conv.id),
+          ...(learned.suggestion ? [auditEvent('sistema', 'sugestao_aprendizado',
+            `Sugestão de FAQ por feedback negativo aguardando aprovação: “${question}”`, conv.id)] : []),
+        ]),
+        conversations: prev.conversations.map((c) => c.id === conv.id ? {
+          ...c, updatedAt: at,
+          messages: c.messages.map((m) => m.id === message.id ? { ...m, feedback, feedbackAt: at } : m),
+        } : c),
+      };
+    });
+    showNotice(feedback === 'util' ? 'Obrigado pelo feedback.' : 'Obrigado. A equipe vai revisar essa resposta.');
+  }
+
+  function decideSuggestion(suggestion: LearningSuggestion, approve: boolean) {
+    const draft = suggestionDrafts[suggestion.id];
+    const answer = (draft?.answer ?? suggestion.proposedAnswer).trim();
+    const keywords = (draft?.keywords ?? suggestion.keywords).trim();
+    if (approve && (answer.length < 3 || /a definir pela equipe/i.test(answer) || !keywords)) {
+      showNotice('Edite a resposta proposta e as palavras-chave antes de aprovar. Nada entra na base sem revisão.');
+      return;
+    }
+    const at = new Date().toISOString();
+    setState((prev) => ({
+      ...prev,
+      kb: approve ? { ...prev.kb, faqs: [...prev.kb.faqs, {
+        id: uid(), question: suggestion.question, answer, keywords,
+      }] } : prev.kb,
+      suggestions: prev.suggestions.map((x) => x.id === suggestion.id
+        ? { ...x, proposedAnswer: answer, keywords, status: approve ? 'aprovada' as const : 'recusada' as const, decidedAt: at } : x),
+      audit: appendAudit(prev, [auditEvent('equipe', approve ? 'sugestao_aprovada' : 'sugestao_recusada',
+        approve ? `FAQ aprovada e adicionada à base: “${suggestion.question}”` : `Sugestão recusada: “${suggestion.question}”`,
+        suggestion.sourceConversationId)]),
+    }));
+    if (approve) setKbEpoch((n) => n + 1);
+    showNotice(approve ? 'Sugestão aprovada e FAQ adicionada à base.' : 'Sugestão recusada.');
+  }
+
+  function profileAction(profile: CustomerProfile, action: 'apagar' | 'optout') {
+    const label = profile.name ?? 'cliente';
+    if (!window.confirm(action === 'apagar'
+      ? `Apagar a memória local de ${label} (perfil e preferências)?`
+      : `Registrar opt-out de memória para ${label} e limpar preferências?`)) return;
+    const at = new Date().toISOString();
+    setState((prev) => {
+      if (action === 'apagar') {
+        const deleted = deleteProfileMemory(prev.profiles, prev.conversations, profile.id);
+        return { ...prev, profiles: deleted.profiles, conversations: deleted.conversations,
+          audit: appendAudit(prev, [auditEvent('equipe', 'memoria_apagada', `Memória local apagada para ${label}.`)]) };
+      }
+      const profiles = prev.profiles.map((x) => x.id === profile.id
+        ? { ...x, consent: 'recusado' as const, preferences: {}, updatedAt: at } : x);
+      return { ...prev, profiles,
+        audit: appendAudit(prev, [auditEvent('equipe', 'memoria_optout', `Opt-out de memória registrado para ${label}.`)]) };
+    });
+    showNotice(action === 'apagar' ? 'Memória apagada.' : 'Opt-out registrado e preferências limpas.');
+  }
+
   function exportData() {
     const blob = new Blob([exportState(state)], { type: 'application/json' });
     const url = URL.createObjectURL(blob); const a = document.createElement('a');
@@ -385,6 +500,22 @@ export default function App() {
             </div>
           </details>
 
+          <details className="biz-info privacy-box">
+            <summary>Privacidade e memória</summary>
+            <div>
+              <p>{activeProfile?.consent === 'concedido'
+                ? 'Memória autorizada neste aparelho: nome, telefone e preferências ajudam no retorno.'
+                : activeProfile?.consent === 'recusado'
+                  ? 'Memória recusada: não guardamos preferências suas.'
+                  : 'Sem memória ativa. Só lembramos nome, telefone e preferências com seu consentimento.'}</p>
+              <div className="row">
+                <button type="button" className="ghost small" disabled={typing} onClick={() => send('Pode lembrar de mim')}>Pode lembrar</button>
+                <button type="button" className="ghost small" disabled={typing} onClick={() => send('Não quero memória')}>Não quero memória</button>
+                <button type="button" className="danger-ghost small" disabled={typing} onClick={() => send('Apaga minha memória')}>Apagar minha memória</button>
+              </div>
+            </div>
+          </details>
+
           {paused && <p className="paused-banner" role="status">
             {active.status === 'aguardando_humano'
               ? 'Você está na fila da equipe. O Lume está pausado; pode continuar escrevendo.'
@@ -399,6 +530,14 @@ export default function App() {
                 <div className={`msg msg-${m.role}`}>
                   <span className="sr-only">{m.role === 'cliente' ? 'Você' : m.role === 'lume' ? 'Lume' : m.role === 'humano' ? 'Equipe' : 'Sistema'} às {timeOf(m.at)}: </span>
                   <p>{m.text}</p>
+                  {m.role === 'lume' && <div className="feedback" aria-label="Avaliar resposta do Lume">
+                    <span>Útil?</span>
+                    <button type="button" aria-pressed={m.feedback === 'util'} aria-label="Resposta útil"
+                      className={m.feedback === 'util' ? 'on' : ''} onClick={() => giveFeedback(m, 'util')}>Sim</button>
+                    <button type="button" aria-pressed={m.feedback === 'nao_util'} aria-label="Resposta não útil"
+                      className={m.feedback === 'nao_util' ? 'on' : ''} onClick={() => giveFeedback(m, 'nao_util')}>Não</button>
+                    {m.feedback && <small>obrigado</small>}
+                  </div>}
                   <time dateTime={m.at}>{timeOf(m.at)}</time>
                 </div>
               </article>
@@ -541,6 +680,7 @@ export default function App() {
                 <span className={`chip chip-${active.status}`}>{STATUS_LABEL[active.status]}</span>
               </div>
               <p className="meta">{contactWithPhone(active)} · última atividade {waitLabel(active.updatedAt)}</p>
+              <p className="summary-box"><strong>Resumo:</strong> {summarizeConversation(active, state.appointments)}</p>
               <div className="thread-preview" aria-label="Últimas mensagens da conversa selecionada">
                 {active.messages.slice(-6).map((m) => (
                   <p key={m.id} className={`preview ${m.role}`}>
@@ -567,6 +707,88 @@ export default function App() {
                 <button type="button" className="ghost" onClick={() => setView('cliente')}>Abrir visão do cliente</button>
               </div>
             </div>
+          </section>
+
+
+          <section aria-labelledby="memoria-h" className="panel-card">
+            <div className="section-head"><h2 id="memoria-h">Memória de clientes</h2><span className="pill">{state.profiles.length}</span></div>
+            <p className="meta">Perfil local por telefone/nome, só com consentimento. Telefone mascarado no painel; retorno reconhecido não expõe histórico ao cliente.</p>
+            {state.profiles.length === 0 && <p className="empty">Nenhum perfil local. Perfis nascem quando o cliente autoriza “pode lembrar”.</p>}
+            {state.profiles.map((profile) => {
+              const service = state.kb.services.find((sv) => sv.id === profile.preferences.serviceId)?.name;
+              const weekday = profile.preferences.weekday !== undefined
+                ? ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'][profile.preferences.weekday] : undefined;
+              return (
+                <article key={profile.id} className="profile-card">
+                  <div className="row between">
+                    <strong>{profile.name ?? 'Cliente sem nome'}</strong>
+                    <span className={`chip ${profile.consent === 'concedido' ? 'chip-com_humano' : profile.consent === 'recusado' ? 'chip-aguardando_humano' : ''}`}>
+                      {profile.consent === 'concedido' ? 'memória autorizada' : profile.consent === 'recusado' ? 'opt-out' : 'sem consentimento'}
+                    </span>
+                  </div>
+                  <p className="meta">{maskPhone(profile.phone)} · última visita {waitLabel(profile.lastSeenAt)}</p>
+                  <p className="summary-box">{summarizeProfile(profile, state.conversations, state.appointments, state.kb)}</p>
+                  <p className="meta">Preferências: {[service, profile.preferences.professional, weekday, profile.preferences.time].filter(Boolean).join(' · ') || 'nenhuma'}</p>
+                  <div className="row">
+                    {profile.conversationIds.slice(0, 3).map((id) => (
+                      <button key={id} type="button" className="ghost small"
+                        onClick={() => setState((prev) => ({ ...prev, activeConversationId: id }))}>Ver conversa</button>
+                    ))}
+                    {profile.consent !== 'recusado' && <button type="button" className="ghost small" onClick={() => profileAction(profile, 'optout')}>Registrar opt-out</button>}
+                    <button type="button" className="danger-ghost small" onClick={() => profileAction(profile, 'apagar')}>Apagar memória</button>
+                  </div>
+                </article>
+              );
+            })}
+          </section>
+
+          <section aria-labelledby="qualidade-h" className="panel-card quality-card">
+            <div className="section-head"><h2 id="qualidade-h">Qualidade do agente</h2><span className="pill">{quality.pendingSuggestions}</span></div>
+            <div className="metrics-grid">
+              <div><strong>{Math.round(evaluation.accuracy * 100)}%</strong><span>acerto na suíte ({evaluation.passed}/{evaluation.total})</span></div>
+              <div><strong>{Math.round(evaluation.fallbackRate * 100)}%</strong><span>fallback na suíte</span></div>
+              <div><strong>{Math.round(evaluation.avgConfidence * 100)}%</strong><span>confiança média da suíte</span></div>
+              <div><strong>{quality.feedbackTotal ? `${Math.round(quality.feedbackRate * 100)}%` : '—'}</strong><span>respostas úteis ({quality.feedbackUseful}/{quality.feedbackTotal})</span></div>
+              <div><strong>{Math.round(quality.liveFallbackRate * 100)}%</strong><span>fallback nas conversas</span></div>
+              <div><strong>{quality.consentedProfiles}/{quality.profiles}</strong><span>perfis com consentimento</span></div>
+            </div>
+            <h3>Acerto por intenção</h3>
+            {evaluation.byIntent.map(({ intent, total, passed }) => (
+              <div key={intent} className="bar-row">
+                <span>{INTENT_LABEL[intent]}</span>
+                <span className="bar"><span style={{ width: `${Math.max(6, passed / total * 100)}%` }} /></span>
+                <strong>{passed}/{total}</strong>
+              </div>
+            ))}
+            {evaluation.failures.length > 0 && <div className="errors" role="alert">
+              <strong>Falhas da suíte:</strong>
+              <ul>{evaluation.failures.map((f) => <li key={f.id}>“{f.input}” — esperado {f.expected}; obtido {f.got}</li>)}</ul>
+            </div>}
+            <h3>Sugestões de aprendizado</h3>
+            <p className="meta">Nada entra na base sozinho: revise resposta e palavras-chave e aprove. Aprovadas viram FAQ; recusadas ficam no histórico.</p>
+            {state.suggestions.filter((x) => x.status === 'pendente').length === 0
+              && <p className="empty">Nenhuma sugestão aguardando aprovação.</p>}
+            {state.suggestions.filter((x) => x.status === 'pendente').map((suggestion) => (
+              <article key={suggestion.id} className="profile-card">
+                <strong>“{suggestion.question}”</strong>
+                <p className="meta">{suggestion.reason} · {waitLabel(suggestion.createdAt)}</p>
+                <label>Resposta proposta
+                  <textarea rows={3} value={suggestionDrafts[suggestion.id]?.answer ?? suggestion.proposedAnswer}
+                    onChange={(e) => setSuggestionDrafts((d) => ({ ...d, [suggestion.id]: {
+                      answer: e.target.value, keywords: d[suggestion.id]?.keywords ?? suggestion.keywords } }))} />
+                </label>
+                <label>Palavras-chave
+                  <input value={suggestionDrafts[suggestion.id]?.keywords ?? suggestion.keywords}
+                    onChange={(e) => setSuggestionDrafts((d) => ({ ...d, [suggestion.id]: {
+                      answer: d[suggestion.id]?.answer ?? suggestion.proposedAnswer, keywords: e.target.value } }))} />
+                </label>
+                <div className="row">
+                  <button type="button" className="primary" onClick={() => decideSuggestion(suggestion, true)}>Aprovar e adicionar à FAQ</button>
+                  <button type="button" className="danger-ghost" onClick={() => decideSuggestion(suggestion, false)}>Recusar</button>
+                </div>
+              </article>
+            ))}
+            <p className="meta">{quality.approvedSuggestions} sugestão(ões) aprovada(s) · {quality.rejectedSuggestions} recusada(s) · {quality.optedOutProfiles} opt-out(s).</p>
           </section>
 
           <KbEditor key={kbEpoch} kb={state.kb} onSave={(kb) => {
@@ -665,6 +887,11 @@ function KbEditor({ kb, onSave }: { kb: KnowledgeBase; onSave: (kb: KnowledgeBas
       <label>Pagamentos (separados por vírgula)
         <input value={draft.paymentMethods.join(', ')}
           onChange={(e) => patch({ paymentMethods: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })} /></label>
+
+      <label>Profissionais (separados por vírgula)
+        <input value={draft.professionals.join(', ')}
+          onChange={(e) => patch({ professionals: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
+        <small>Preferência é anotada; agenda continua de uma cadeira nesta demo.</small></label>
 
       <div className="row between"><h3>Serviços</h3>
         <button type="button" className="ghost small" onClick={() => {

@@ -174,3 +174,15 @@ label small{color:var(--muted);font-weight:600}
   .action-meta div:last-child{grid-column:auto}
   .hours-row{grid-template-columns:64px 82px 1fr 1fr;gap:6px}
 }
+
+/* Etapa 3: memória, feedback e qualidade */
+.privacy-box .row{padding-bottom:12px}
+.feedback{display:flex;align-items:center;gap:6px;margin-top:8px;color:var(--muted);font-size:.82rem;font-weight:700}
+.feedback button{min-height:44px;min-width:52px;border:1px solid var(--line);border-radius:999px;background:#f2f7ff;color:var(--navy-800);font-weight:800;padding:6px 12px}
+.feedback button.on{background:var(--navy-900);color:#fff;border-color:var(--navy-900)}
+.feedback small{color:var(--ok);font-weight:800}
+.summary-box{margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:13px;background:#f6f9fe;color:var(--ink);font-size:.9rem;overflow-wrap:anywhere}
+.profile-card{border:1px solid var(--line);border-radius:15px;padding:13px;display:flex;flex-direction:column;gap:9px;background:#fbfdff}
+.profile-card .meta{overflow-wrap:anywhere}
+.quality-card{border-top:5px solid var(--cyan)}
+@media (max-width:640px){.feedback button{min-width:56px}.profile-card .row button{flex:1 1 auto}}

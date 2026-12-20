@@ -1,6 +1,6 @@
 import { formatBRL, formatHours } from './knowledge.ts';
 import { checkSlot, findAvailableSlots, formatDateTime, formatTime, suggestedSlots } from './schedule.ts';
-import type { Appointment, EngineContext, EngineResult, Intent, KnowledgeBase, Service } from './types.ts';
+import type { Appointment, CustomerPreferences, EngineContext, EngineResult, Intent, KnowledgeBase, Service } from './types.ts';
 
 /**
  * Motor determinístico PT-BR, sem IA generativa e sem rede.
@@ -21,6 +21,8 @@ const SIGNALS: Record<string, string[]> = {
   cancelamento: ['cancelar', 'cancela', 'desmarcar', 'nao vou conseguir ir', 'cancelamento'],
   localizacao: ['onde fica', 'endereco', 'localizacao', 'como chego', 'onde e', 'fica onde', 'mapa'],
   pagamento: ['pagamento', 'pix', 'cartao', 'aceita', 'forma de pagar', 'pagar', 'parcela', 'dinheiro'],
+  memoria: ['pode lembrar', 'lembrar de mim', 'nao quero memoria', 'apaga minha memoria', 'apagar minha memoria', 'esquece de mim', 'sem memoria', 'autorizo lembrar', 'pode guardar'],
+  preferencia: ['prefiro', 'minha preferencia', 'sempre faco', 'de costume'],
   humano: ['humano', 'atendente', 'falar com pessoa', 'falar com alguem', 'gerente', 'reclamacao', 'reclamar', 'problema serio', 'responsavel'],
 };
 const SYNONYMS: Record<string, string[]> = {
@@ -101,7 +103,7 @@ function scoreIntent(text: string): { intent: Intent; score: number } {
   for (const [intent, phrases] of Object.entries(SIGNALS)) {
     let score = 0;
     for (const p of phrases) if (text.includes(p)) score += p.includes(' ') ? 2 : 1;
-    const priority = intent === 'humano' ? .6 : intent === 'remarcacao' ? .5
+    const priority = intent === 'memoria' ? .9 : intent === 'preferencia' ? .7 : intent === 'humano' ? .6 : intent === 'remarcacao' ? .5
       : intent === 'cancelamento' ? .4 : intent === 'agendamento' ? .3 : 0;
     if (score > 0 && score + priority > bestScore) { bestScore = score + priority; best = intent as Intent; }
   }
@@ -114,6 +116,7 @@ function fallback(kb: KnowledgeBase, detail?: string): EngineResult {
     reply: `${detail ? `${detail} ` : ''}Não tenho essa informação na base da ${kb.businessName}, então prefiro não inventar. Transferi você para uma pessoa da equipe — o atendimento automático fica pausado até ela responder.`,
     intent: 'desconhecido', confidence: .25, source: 'Sem fonte na base — fallback humano', handoff: true,
     pendingAction: { kind: 'transferencia', summary: 'Cliente pediu algo fora da base de conhecimento.', priority: 'alta' },
+    learningSuggestion: { question: '', proposedAnswer: 'Resposta a definir pela equipe antes de aprovar.', keywords: '', reason: 'Pergunta fora da base (fallback humano).' },
   };
 }
 function asksUnknownServicePrice(text: string): boolean {
@@ -141,6 +144,21 @@ function ownAppointment(ctx: EngineContext, service?: Service): Appointment | un
     .sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
 }
 
+export function extractPreferences(rawText: string, kb: KnowledgeBase): CustomerPreferences {
+  const text = normalize(rawText);
+  const service = findService(text, kb);
+  const professional = kb.professionals.find((name) => new RegExp(`\\b${normalize(name)}\\b`).test(text));
+  const weekdayName = Object.keys(WEEKDAYS).find((d) => new RegExp(`\\b${d}\\b`).test(text));
+  const time = text.match(/\b([01]?\d|2[0-3])(?::([0-5]\d)|h([0-5]\d)?)\b/);
+  return {
+    ...(service ? { serviceId: service.id } : {}),
+    ...(professional ? { professional } : {}),
+    ...(weekdayName ? { weekday: WEEKDAYS[weekdayName] } : {}),
+    ...(time ? { time: `${String(Number(time[1])).padStart(2, '0')}:${time[2] ?? time[3] ?? '00'}` } : {}),
+  };
+}
+const hasPreference = (p: CustomerPreferences) => Object.keys(p).length > 0;
+
 export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext = {}): EngineResult {
   const now = ctx.now ?? new Date();
   const text = normalize(rawText);
@@ -150,22 +168,89 @@ export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext =
 
   const { intent, score } = scoreIntent(text);
   const confidence = confidenceFor(score);
-  const service = findService(text, kb);
-  const when = resolveWhen(text, now);
   const appointments = ctx.appointments ?? [];
+  const profile = ctx.profile?.consent === 'concedido' ? ctx.profile : undefined;
+  const preferencePatch = extractPreferences(rawText, kb);
+  const consentPrompt = contactPatch && !profile && ctx.profile?.consent !== 'recusado'
+    ? '\nPosso lembrar seu nome, telefone e preferências neste aparelho para facilitar o retorno? Responda “pode lembrar” ou “não quero memória”.' : '';
+  const withConsent = (r: EngineResult): EngineResult => consentPrompt && !r.handoff
+    ? { ...r, reply: r.reply + consentPrompt } : r;
+  let service = findService(text, kb);
+  let when = resolveWhen(text, now);
+  if (intent === 'agendamento' && profile) {
+    if (!service && profile.preferences.serviceId) service = kb.services.find((sv) => sv.id === profile.preferences.serviceId);
+    if ((!when.hasDay || !when.hasTime) && (profile.preferences.weekday !== undefined || profile.preferences.time)) {
+      const date = when.date ? new Date(when.date) : new Date(now);
+      if (!when.hasDay && profile.preferences.weekday !== undefined) {
+        let diff = (profile.preferences.weekday - now.getDay() + 7) % 7;
+        if (diff === 0) diff = 7;
+        date.setDate(now.getDate() + diff);
+      }
+      if (!when.hasTime && profile.preferences.time) {
+        const [h, m] = profile.preferences.time.split(':').map(Number);
+        date.setHours(h, m, 0, 0);
+      } else if (when.hasTime && when.date) date.setHours(when.date.getHours(), when.date.getMinutes(), 0, 0);
+      when = { date, hasDay: when.hasDay || profile.preferences.weekday !== undefined,
+        hasTime: when.hasTime || Boolean(profile.preferences.time) };
+    }
+  }
+
+  if (intent === 'memoria') {
+    const apagar = /apaga|apagar|esquece|exclui|deleta/.test(text);
+    const recusar = !apagar && /nao quero|sem memoria|nao pode|nao autoriza/.test(text);
+    if (apagar) return {
+      reply: 'Pronto: apaguei sua memória local (perfil e preferências) deste aparelho. A conversa atual continua visível para a equipe concluir o atendimento.',
+      intent, confidence: .95, source: 'Privacidade: exclusão de memória a pedido do cliente', handoff: false,
+      contactPatch, memoryAction: 'apagar',
+    };
+    if (recusar) return {
+      reply: 'Entendido: não vou guardar memória nem preferências suas. Posso atender normalmente sem lembrar de você.',
+      intent, confidence: .95, source: 'Privacidade: opt-out de memória', handoff: false,
+      contactPatch, memoryAction: 'recusar',
+    };
+    const known = contact.customerName || contact.customerPhone || ctx.customerName || ctx.customerPhone;
+    return {
+      reply: known
+        ? 'Obrigado! Vou lembrar nome, telefone e preferências só neste aparelho. Você pode pedir “apaga minha memória” quando quiser.'
+        : 'Posso lembrar, sim. Para associar ao seu perfil, me diga nome e telefone (ex.: “meu nome é Ana, 11 99999-0000”).',
+      intent, confidence: .95, source: 'Privacidade: consentimento de memória', handoff: false,
+      contactPatch, memoryAction: 'conceder',
+      preferencePatch: hasPreference(preferencePatch) ? preferencePatch : undefined,
+    };
+  }
+  if (intent === 'preferencia') {
+    const labels = [
+      kb.services.find((sv) => sv.id === preferencePatch.serviceId)?.name,
+      preferencePatch.professional,
+      preferencePatch.weekday !== undefined ? Object.keys(WEEKDAYS).find((d) => WEEKDAYS[d] === preferencePatch.weekday) : undefined,
+      preferencePatch.time,
+    ].filter(Boolean).join(' · ');
+    return withConsent({
+      reply: labels
+        ? profile
+          ? `Anotei sua preferência: ${labels}. Uso como sugestão, sem confirmar nada sem sua aprovação.`
+          : `Entendi sua preferência: ${labels}. Para eu guardar para o retorno, preciso do seu consentimento e nome/telefone.`
+        : 'Qual preferência quer salvar: serviço, profissional, dia ou horário?',
+      intent, confidence, source: 'Memória: preferência informada pelo cliente', handoff: false,
+      contactPatch, preferencePatch: hasPreference(preferencePatch) ? preferencePatch : undefined,
+    });
+  }
 
   // Mensagem só de contato (ex.: resposta ao pedido de nome/telefone).
   if (intent === 'desconhecido' && contactPatch) {
     const parts = [contact.customerName, contact.customerPhone].filter(Boolean).join(' · ');
-    return {
-      reply: `Perfeito, anotei: ${parts}. Se quiser, peça um agendamento com serviço, dia e horário.`,
-      intent: 'contato', confidence: .9, source: 'Contato informado pelo cliente', handoff: false, contactPatch,
-    };
+    return withConsent({
+      reply: profile
+        ? `Que bom te ver de novo${profile.name ? `, ${profile.name.split(' ')[0]}` : ''}! Reconheci seu retorno sem expor seus dados. Quer agendar ou ver preços e horários?`
+        : `Perfeito, anotei: ${parts}. Se quiser, peça um agendamento com serviço, dia e horário.`,
+      intent: 'contato', confidence: .9, source: profile ? 'Memória autorizada: cliente reconhecido' : 'Contato informado pelo cliente',
+      handoff: false, contactPatch, recognized: Boolean(profile),
+    });
   }
 
   switch (intent) {
     case 'saudacao':
-      return { reply: `Olá! Sou o Lume, atendimento da ${kb.businessName}. Posso ajudar com preços, horários, endereço, pagamento e agendamentos.`, intent, confidence, source: 'Base: apresentação do negócio', handoff: false, contactPatch };
+      return { reply: profile ? `Olá de novo${profile.name ? `, ${profile.name.split(' ')[0]}` : ''}! Posso ajudar com preços, horários e agendamentos.` : `Olá! Sou o Lume, atendimento da ${kb.businessName}. Posso ajudar com preços, horários, endereço, pagamento e agendamentos.`, intent, confidence, source: profile ? 'Memória autorizada: cliente reconhecido' : 'Base: apresentação do negócio', handoff: false, contactPatch, recognized: Boolean(profile) };
     case 'humano':
       return {
         reply: 'Claro — transferi você para uma pessoa da equipe. O atendimento automático fica pausado e você pode continuar escrevendo por aqui.',
@@ -174,7 +259,7 @@ export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext =
       };
     case 'precos': {
       if (service) return { reply: `${service.name}: ${formatBRL(service.priceBRL)} (cerca de ${service.durationMin} min). ${service.description}`, intent, confidence, source: `Base: serviços > ${service.name}`, handoff: false, contactPatch };
-      if (asksUnknownServicePrice(text)) return { ...fallback(kb, 'Esse serviço não está na nossa base de preços.'), intent: 'precos', confidence: .4, contactPatch };
+      if (asksUnknownServicePrice(text)) { const fb = fallback(kb, 'Esse serviço não está na nossa base de preços.'); return { ...fb, intent: 'precos', confidence: .4, contactPatch, learningSuggestion: fb.learningSuggestion ? { ...fb.learningSuggestion, question: rawText.trim() } : undefined }; }
       return { reply: `Preços cadastrados:\n${kb.services.map((s) => `• ${s.name}: ${formatBRL(s.priceBRL)} (${s.durationMin} min)`).join('\n')}`, intent, confidence, source: 'Base: serviços (lista completa)', handoff: false, contactPatch };
     }
     case 'horarios':
@@ -210,6 +295,7 @@ export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext =
       return {
         reply: `Pedido registrado: ${service.name}, ${formatDateTime(when.date)} (${formatBRL(service.priceBRL)}, ${service.durationMin} min). Ainda NÃO está confirmado — a equipe aprova no painel e você recebe a confirmação aqui.${needsContact ? '\nPara facilitar, me diga seu nome e telefone (ex.: “meu nome é Ana, 11 99999-0000”).' : ''}`,
         intent, confidence, source: `Base: serviços > ${service.name} + agenda`, handoff: false, contactPatch,
+        preferencePatch: { serviceId: service.id, weekday: when.date.getDay(), time: formatTime(when.date) },
         pendingAction: {
           kind: 'agendamento', priority: 'media', serviceId: service.id,
           summary: `${service.name} · ${formatDateTime(when.date)}`,
@@ -265,7 +351,7 @@ export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext =
     default: {
       const faq = matchFaq(text, kb);
       if (faq) return { reply: faq.answer, intent: 'faq', confidence: .88, source: `Base: FAQ > ${faq.question}`, handoff: false, contactPatch };
-      return { ...fallback(kb), contactPatch };
+      const fb = fallback(kb); return { ...fb, contactPatch, learningSuggestion: fb.learningSuggestion ? { ...fb.learningSuggestion, question: rawText.trim() } : undefined };
     }
   }
 }

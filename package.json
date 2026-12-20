@@ -3,7 +3,7 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
-  "description": "Lume — agente de atendimento demo para barbearia, com agenda, aprovação humana e painel operacional. / Demo barbershop support agent with scheduling, human approval and operations panel.",
+  "description": "Lume — agente de atendimento demo para barbearia, com memória consentida, qualidade avaliada, agenda e aprovação humana. / Demo barbershop support agent with consented memory, evaluated quality, scheduling and human approval.",
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/react": "^19.0.0",
@@ -28,5 +28,5 @@
     "typecheck": "tsc -b --noEmit"
   },
   "type": "module",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

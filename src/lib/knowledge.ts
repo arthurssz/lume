@@ -31,6 +31,7 @@ export const DEMO_KB: KnowledgeBase = {
     { id: 'faq-atraso', question: 'E se eu atrasar?', answer: 'Seguramos o horário por até 10 minutos. Depois disso, a equipe tenta encaixar ou remarcar.', keywords: 'atraso atrasar tolerancia cheguei tarde' },
     { id: 'faq-produtos', question: 'Vocês vendem produtos?', answer: 'Vendemos pomada e óleo de barba no balcão. Preços e estoque são confirmados pela equipe.', keywords: 'produto pomada oleo comprar venda' },
   ],
+  professionals: ['Rafa', 'Bia', 'Leo'],
   quickReplies: [
     { id: 'qr-ola', label: 'Saudação', text: 'Olá! Sou da equipe da Barbearia Lume. Como posso ajudar?' },
     { id: 'qr-confirmado', label: 'Confirmado', text: 'Seu horário está confirmado. Chegue com 5 minutos de antecedência, por favor.' },
@@ -72,6 +73,8 @@ export function validateKnowledgeBase(kb: KnowledgeBase): string[] {
   const errors: string[] = [];
   if (kb.businessName.trim().length < 2) errors.push('Nome do negócio é obrigatório.');
   if (kb.address.trim().length < 5) errors.push('Endereço é obrigatório.');
+  if (kb.professionals.some((p) => !p.trim())) errors.push('Profissional sem nome na base.');
+  if (new Set(kb.professionals.map((p) => p.trim().toLowerCase())).size !== kb.professionals.length) errors.push('Profissional duplicado na base.');
   if (kb.paymentMethods.length === 0) errors.push('Informe ao menos uma forma de pagamento.');
   if (kb.services.length === 0) errors.push('Cadastre ao menos um serviço.');
   const names = new Set<string>();

@@ -36,15 +36,15 @@ try {
   }
 
   const sw = await (await fetch(base + '/sw.js')).text();
-  if (!sw.includes('lume-v2')) throw new Error('service worker inesperado');
+  if (!sw.includes('lume-v3')) throw new Error('service worker inesperado');
 
   const asset = index.match(/src="([^"]+\.js)"/)?.[1];
   if (!asset) throw new Error('bundle JS não encontrado no index');
   const js = await (await fetch(base + asset)).text();
-  for (const marker of ['Pendências', 'Responder como equipe', 'Base de conhecimento', 'Auditoria', 'Agente pausado', 'telefone não informado', 'Ver todos os', 'Fila humana reconciliada', 'valor agendado']) {
+  for (const marker of ['Pendências', 'Responder como equipe', 'Base de conhecimento', 'Auditoria', 'Agente pausado', 'telefone não informado', 'Ver todos os', 'Fila humana reconciliada', 'valor agendado', 'Privacidade e memória', 'Memória de clientes', 'Qualidade do agente', 'Sugestões de aprendizado', 'Avaliar resposta do Lume']) {
     if (!js.includes(marker)) throw new Error('bundle sem marcador da Etapa 2: ' + marker);
   }
-  console.log('e2e-smoke OK — shell, PWA e marcadores da Etapa 2 respondem.');
+  console.log('e2e-smoke OK — shell, PWA e marcadores da Etapa 3 respondem.');
 } finally {
   try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill('SIGTERM'); }
 }

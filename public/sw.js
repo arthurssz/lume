@@ -1,5 +1,5 @@
 /* Lume PWA — cache mínimo do shell; dados da demo ficam no localStorage. */
-const CACHE = 'lume-v2';
+const CACHE = 'lume-v3';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
