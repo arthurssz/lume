@@ -46,8 +46,13 @@ métricas e auditoria; metadados técnicos ficam só no painel, não para o clie
   **auditoria** de respostas, decisões e edições.
 - **Migração segura v1 → v2**: conversas, ações, agendamentos e edições da
   Etapa 1 são preservados; estado corrompido é rejeitado e volta à demo.
-- **Acessibilidade**: alvos ≥ 44px, rótulos, `aria-live`, foco visível,
-  autor/horário para leitor de tela e `prefers-reduced-motion`.
+  Rótulos antigos ("sábado às 10:00") viram data concreta quando dá para
+  reconstruir; sem data/telefone recuperável, o painel mostra isso
+  explicitamente ("data/telefone não informado") em vez de esconder.
+- **Acessibilidade**: alvos ≥ 44px, rótulos, um único `aria-live` para avisos
+  (toast em fluxo, expira sozinho), foco visível, autor/horário para leitor
+  de tela e `prefers-reduced-motion`. Header/contato não truncam no mobile;
+  horários livres mostram manhã, tarde e noite (todos expansíveis).
 - **PWA** instalável (manifest + service worker `lume-v2`) e persistência
   local com exportar JSON/apagar dados.
 
@@ -57,6 +62,8 @@ métricas e auditoria; metadados técnicos ficam só no painel, não para o clie
   negócio são duas visões do mesmo aparelho/navegador.
 - Agenda é de uma cadeira só, sem profissionais, lembretes, pagamento ou
   notificações. Conflito considera agendamentos confirmados locais.
+  Agendamento migrado sem data reconstruível não bloqueia horário até ser
+  remarcado pela equipe.
 - Motor determinístico por intenções/FAQ, sem IA generativa: entende o escopo
   cadastrado e transfere o resto, em vez de inventar.
 - `localStorage` não é cofre: proibido usar dados reais nesta etapa.

@@ -77,3 +77,31 @@ export function slotsForDay(
   }
   return out;
 }
+
+/**
+ * Amostra representativa do dia (manhã/tarde/noite), em vez dos primeiros
+ * horários consecutivos — que mostravam só a manhã no painel e no chat.
+ */
+export function representativeSlots(slots: Date[], limit = 6): Date[] {
+  if (slots.length <= limit) return slots;
+  const picked: Date[] = [];
+  for (let i = 0; i < limit; i++) {
+    const slot = slots[Math.round(i * (slots.length - 1) / (limit - 1))];
+    if (!picked.some((d) => d.getTime() === slot.getTime())) picked.push(slot);
+  }
+  return picked;
+}
+
+/** Sugestões para um dia (ou próximo dia aberto), espalhadas pelo expediente. */
+export function suggestedSlots(
+  kb: KnowledgeBase, service: Service, appointments: Appointment[],
+  from: Date, now = new Date(), limit = 6,
+): Date[] {
+  for (let offset = 0; offset < 8; offset++) {
+    const day = new Date(from); day.setDate(day.getDate() + offset);
+    const slots = slotsForDay(kb, service, appointments, day, now)
+      .filter((d) => offset > 0 || d.getTime() > Math.max(now.getTime(), from.getTime() - 1));
+    if (slots.length) return representativeSlots(slots, limit);
+  }
+  return [];
+}

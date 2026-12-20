@@ -42,7 +42,10 @@ export const DEMO_KB: KnowledgeBase = {
 };
 
 export function formatBRL(value: number): string {
-  return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  // Sem espaço após R$: evita quebra feia em telas estreitas ("R$" / "45,00").
+  const [reais, centavos] = Math.abs(value).toFixed(2).split('.');
+  const grouped = reais.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${value < 0 ? '-' : ''}R$${grouped},${centavos}`;
 }
 
 /** Aceita "45", "45,90", "R$ 1.234,56". Retorna null se inválido. */

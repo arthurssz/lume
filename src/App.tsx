@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { respond } from './lib/engine.ts';
 import { formatBRL, parseBRL, validateKnowledgeBase } from './lib/knowledge.ts';
 import { computeMetrics } from './lib/metrics.ts';
-import { checkSlot, formatDateTime, slotsForDay } from './lib/schedule.ts';
+import { checkSlot, formatDateTime, representativeSlots, slotsForDay } from './lib/schedule.ts';
 import { auditEvent, clearState, exportState, loadState, saveState, seedState, uid } from './lib/store.ts';
 import type { Appointment, Conversation, KnowledgeBase, LumeState, Message, PendingAction } from './lib/types.ts';
 
@@ -41,13 +41,25 @@ const toLocalInput = (iso?: string) => {
 const contactLabel = (c?: Conversation, a?: PendingAction) =>
   [a?.customerName ?? c?.customerName, a?.customerPhone ?? c?.customerPhone].filter(Boolean).join(' · ')
   || c?.customerLabel || 'Cliente';
+/** Painel nunca esconde ausência de telefone (comum em dado migrado). */
+const contactWithPhone = (c?: Conversation, a?: PendingAction) => {
+  const name = a?.customerName ?? c?.customerName ?? c?.customerLabel ?? 'Cliente';
+  const phone = a?.customerPhone ?? c?.customerPhone;
+  return `${name} · ${phone ?? 'telefone não informado'}`;
+};
+const DECISION_LABEL: Record<PendingAction['kind'], { yes: string; no: string }> = {
+  agendamento: { yes: 'aprovado', no: 'recusado' },
+  cancelamento: { yes: 'aprovado', no: 'recusado' },
+  remarcacao: { yes: 'aprovada', no: 'recusada' },
+  transferencia: { yes: 'assumida', no: 'devolvida ao Lume' },
+};
 
 export default function App() {
   const [state, setState] = useState<LumeState>(() => loadState(localStorage));
   const [view, setView] = useState<View>('cliente');
   const [draft, setDraft] = useState('');
   const [humanDraft, setHumanDraft] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ id: number; text: string } | null>(null);
   const [typing, setTyping] = useState(false);
   const [suggestionsOpen, setSuggestionsOpen] = useState(true);
   const [search, setSearch] = useState('');
@@ -59,6 +71,12 @@ export default function App() {
   const humanRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => { saveState(localStorage, state); }, [state]);
+  const showNotice = (text: string) => setNotice({ id: Date.now() + Math.random(), text });
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice((n) => (n?.id === notice.id ? null : n)), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const active = state.conversations.find((c) => c.id === state.activeConversationId) ?? state.conversations[0];
   const pending = useMemo(() => state.actions.filter((a) => a.status === 'pendente')
     .sort((a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] || a.createdAt.localeCompare(b.createdAt)), [state.actions]);
@@ -89,7 +107,7 @@ export default function App() {
         conversations: prev.conversations.map((c) => c.id === conv.id
           ? { ...c, messages: [...c.messages, customerMsg], updatedAt: at } : c),
       }));
-      setNotice('Mensagem enviada para a equipe. O Lume está pausado nesta conversa.');
+      showNotice('Mensagem enviada para a equipe. O Lume está pausado nesta conversa.');
       return;
     }
 
@@ -151,11 +169,11 @@ export default function App() {
 
     if (approve && (action.kind === 'agendamento' || action.kind === 'remarcacao')) {
       const service = state.kb.services.find((s) => s.id === action.serviceId);
-      if (!service || !action.startsAt) { setNotice('Ação sem serviço/horário válido. Recuse e peça nova solicitação.'); return; }
+      if (!service || !action.startsAt) { showNotice('Ação sem serviço/horário válido. Recuse e peça nova solicitação.'); return; }
       const startsAt = new Date(action.startsAt);
       const check = checkSlot(state.kb, service, startsAt, appointments, new Date(), action.appointmentId);
       if (!check.ok || !check.endsAt) {
-        setNotice(`Não aprovei: ${check.reason}. A ação continua pendente para remarcar/recusar.`);
+        showNotice(`Não aprovei: ${check.reason}. A ação continua pendente para remarcar/recusar.`);
         return;
       }
       if (action.kind === 'agendamento') {
@@ -189,15 +207,21 @@ export default function App() {
     setState((prev) => ({
       ...prev, appointments,
       actions: prev.actions.map((a) => a.id === action.id
-        ? { ...a, status: approve ? 'aprovada' : 'recusada', decidedAt: at } : a),
-      audit: appendAudit(prev, [auditEvent('equipe', approve ? 'acao_aprovada' : 'acao_recusada',
-        `${KIND_LABEL[action.kind]} ${approve ? 'aprovada' : 'recusada'}: ${action.summary}`, action.conversationId)]),
+        ? { ...a, status: action.kind === 'transferencia'
+            ? (approve ? 'assumida' as const : 'devolvida' as const)
+            : (approve ? 'aprovada' as const : 'recusada' as const), decidedAt: at } : a),
+      audit: appendAudit(prev, [auditEvent('equipe',
+        action.kind === 'transferencia' ? (approve ? 'transferencia_assumida' : 'transferencia_devolvida')
+          : (approve ? 'acao_aprovada' : 'acao_recusada'),
+        `${KIND_LABEL[action.kind]} ${DECISION_LABEL[action.kind][approve ? 'yes' : 'no']}: ${action.summary}`, action.conversationId)]),
       conversations: prev.conversations.map((c) => c.id === action.conversationId ? {
         ...c, status: status ?? c.status, updatedAt: at,
         messages: [...c.messages, { id: uid(), role: 'sistema' as const, text: systemText, at }],
       } : c),
     }));
-    setNotice(approve ? 'Ação aprovada e cliente avisado.' : 'Ação recusada e cliente avisado.');
+    showNotice(action.kind === 'transferencia'
+      ? (approve ? 'Conversa assumida pela equipe.' : 'Conversa devolvida ao Lume.')
+      : `${KIND_LABEL[action.kind]} ${DECISION_LABEL[action.kind][approve ? 'yes' : 'no']} e cliente avisado.`);
     if (approve && action.kind === 'transferencia') {
       setState((prev) => ({ ...prev, activeConversationId: action.conversationId }));
       window.setTimeout(() => humanRef.current?.focus(), 50);
@@ -210,6 +234,8 @@ export default function App() {
       : status === 'com_lume' ? 'A conversa voltou para o Lume.' : '';
     setState((prev) => ({
       ...prev,
+      actions: prev.actions.map((a) => a.conversationId === convId && a.kind === 'transferencia' && a.status === 'pendente'
+        ? { ...a, status: status === 'com_humano' ? 'assumida' as const : 'devolvida' as const, decidedAt: at } : a),
       audit: appendAudit(prev, [auditEvent('equipe', 'status_conversa', `Conversa marcada como ${STATUS_LABEL[status]}.`, convId)]),
       conversations: prev.conversations.map((c) => c.id === convId ? {
         ...c, status, updatedAt: at,
@@ -226,14 +252,14 @@ export default function App() {
     setState((prev) => ({
       ...prev,
       actions: prev.actions.map((a) => a.conversationId === conv.id && a.kind === 'transferencia' && a.status === 'pendente'
-        ? { ...a, status: 'aprovada' as const, decidedAt: at } : a),
+        ? { ...a, status: 'assumida' as const, decidedAt: at } : a),
       audit: appendAudit(prev, [auditEvent('equipe', 'resposta_humana', `Equipe respondeu: “${clean.slice(0, 80)}”`, conv.id)]),
       conversations: prev.conversations.map((c) => c.id === conv.id ? {
         ...c, status: 'com_humano', updatedAt: at,
         messages: [...c.messages, { id: uid(), role: 'humano' as const, text: clean, at }],
       } : c),
     }));
-    setNotice('Resposta da equipe enviada. Lume pausado nesta conversa.');
+    showNotice('Resposta da equipe enviada. Lume pausado nesta conversa.');
   }
 
   function newConversation() {
@@ -247,7 +273,7 @@ export default function App() {
         messages: [{
           id: uid(), role: 'lume', at, intent: 'saudacao', confidence: .95,
           source: 'Base: apresentação do negócio',
-          text: `Olá! Sou o Lume, atendimento da ${prev.kb.businessName}. ${prev.kb.services.map((s) => `${s.name} ${formatBRL(s.priceBRL)}`).join(' · ')}. Como posso ajudar?`,
+          text: `Olá! Sou o Lume, atendimento da ${prev.kb.businessName}. Posso ajudar com preços, horários e agendamentos. Como posso ajudar?`,
         }],
       }, ...prev.conversations],
     }));
@@ -266,17 +292,17 @@ export default function App() {
         messages: [...c.messages, { id: uid(), role: 'sistema' as const, at, text: `A equipe cancelou: ${appt.serviceName}, ${appt.whenLabel}. Quer remarcar?` }],
       } : c),
     }));
-    setNotice('Agendamento cancelado e cliente avisado.');
+    showNotice('Agendamento cancelado e cliente avisado.');
   }
 
   function panelReschedule(appt: Appointment) {
     const raw = reschedule[appt.id];
     const service = state.kb.services.find((s) => s.id === appt.serviceId)
       ?? state.kb.services.find((s) => s.name === appt.serviceName);
-    if (!raw || !service) { setNotice('Escolha a nova data/hora para remarcar.'); return; }
+    if (!raw || !service) { showNotice('Escolha a nova data/hora para remarcar.'); return; }
     const startsAt = new Date(raw);
     const check = checkSlot(state.kb, service, startsAt, state.appointments, new Date(), appt.id);
-    if (!check.ok || !check.endsAt) { setNotice(`Não remarquei: ${check.reason}.`); return; }
+    if (!check.ok || !check.endsAt) { showNotice(`Não remarquei: ${check.reason}.`); return; }
     const at = new Date().toISOString();
     setState((prev) => ({
       ...prev,
@@ -288,19 +314,19 @@ export default function App() {
         messages: [...c.messages, { id: uid(), role: 'sistema' as const, at, text: `A equipe remarcou: ${appt.serviceName}, ${formatDateTime(startsAt)}.` }],
       } : c),
     }));
-    setNotice('Agendamento remarcado e cliente avisado.');
+    showNotice('Agendamento remarcado e cliente avisado.');
   }
 
   function exportData() {
     const blob = new Blob([exportState(state)], { type: 'application/json' });
     const url = URL.createObjectURL(blob); const a = document.createElement('a');
     a.href = url; a.download = 'lume-dados-locais.json'; a.click(); URL.revokeObjectURL(url);
-    setNotice('Dados locais exportados em JSON.');
+    showNotice('Dados locais exportados em JSON.');
   }
   function eraseData() {
     if (!window.confirm('Apagar todos os dados locais do Lume neste aparelho e voltar à demo inicial?')) return;
     clearState(localStorage); setState(seedState()); setKbEpoch((n) => n + 1); setView('cliente');
-    setNotice('Dados locais apagados. Demo restaurada.');
+    showNotice('Dados locais apagados. Demo restaurada.');
   }
 
   const filteredConversations = state.conversations.filter((c) => {
@@ -311,7 +337,7 @@ export default function App() {
       && (intentFilter === 'todas' || lastIntent === intentFilter);
   });
   const upcoming = state.appointments.filter((a) => a.status === 'confirmado')
-    .sort((a, b) => String(a.startsAt ?? '9999').localeCompare(String(b.startsAt ?? '9999')));
+    .sort((a, b) => String(a.startsAt ?? '').localeCompare(String(b.startsAt ?? '')));
   const todayService = state.kb.services[0];
   const todaySlots = todayService ? slotsForDay(state.kb, todayService, state.appointments, new Date()) : [];
   const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
@@ -336,9 +362,8 @@ export default function App() {
         </nav>
       </header>
 
-      <p className="sr-only" role="status" aria-live="polite">{notice}</p>
-      {notice && <div className="notice" role="status"><span>{notice}</span>
-        <button type="button" aria-label="Fechar aviso" onClick={() => setNotice('')}>×</button></div>}
+      {notice && <div className="notice" key={notice.id} role="status" aria-live="polite"><span>{notice.text}</span>
+        <button type="button" aria-label="Fechar aviso" onClick={() => setNotice(null)}>×</button></div>}
 
       {view === 'cliente' ? (
         <main className="chat-shell">
@@ -416,9 +441,9 @@ export default function App() {
                   </div>
                   <p className="action-summary">{a.summary}</p>
                   <dl className="action-meta">
-                    <div><dt>Cliente</dt><dd>{contactLabel(conv, a)}</dd></div>
+                    <div><dt>Cliente</dt><dd>{contactWithPhone(conv, a)}</dd></div>
                     <div><dt>Espera</dt><dd>{waitLabel(a.createdAt)}</dd></div>
-                    <div><dt>Mensagem</dt><dd>“{a.originalMessage}”</dd></div>
+                    {a.originalMessage && a.originalMessage !== a.summary && <div><dt>Mensagem</dt><dd>“{a.originalMessage}”</dd></div>}
                   </dl>
                   <div className="row">
                     <button type="button" className="primary" onClick={() => decide(a, true)}>
@@ -443,14 +468,23 @@ export default function App() {
 
           <section aria-labelledby="agenda-h" className="panel-card">
             <div className="section-head"><h2 id="agenda-h">Agenda</h2><span className="pill">{upcoming.length}</span></div>
-            {todayService && <p className="meta">Livres p/ {todayService.name}: hoje {todaySlots.length ? todaySlots.slice(0, 6).map((d) => timeOf(d.toISOString())).join(' · ') : 'nenhum'}
-              {' '}· amanhã {tomorrowSlots.length ? tomorrowSlots.slice(0, 6).map((d) => timeOf(d.toISOString())).join(' · ') : 'nenhum'}</p>}
+            {todayService && <div className="free-slots">
+              {([['Hoje', todaySlots], ['Amanhã', tomorrowSlots]] as const).map(([label, slots]) => (
+                <div key={label}>
+                  <p className="meta"><strong>{label}</strong> · {slots.length} livre(s) p/ {todayService.name}
+                    {slots.length ? `: ${representativeSlots(slots).map((d) => timeOf(d.toISOString())).join(' · ')}` : ''}</p>
+                  {slots.length > 6 && <details><summary>Ver todos os {slots.length} horários de {label.toLowerCase()}</summary>
+                    <p className="slot-chips">{slots.map((d) => <span key={d.toISOString()}>{timeOf(d.toISOString())}</span>)}</p></details>}
+                </div>
+              ))}
+            </div>}
             {upcoming.length === 0 && <p className="empty">Nenhum agendamento confirmado. Aprove uma solicitação acima.</p>}
             {upcoming.map((a) => (
               <article key={a.id} className="agenda-item">
                 <div>
                   <strong>{a.serviceName}</strong>
-                  <p>{a.whenLabel} · {a.customerName ?? 'Cliente'}{a.customerPhone ? ` · ${a.customerPhone}` : ''}</p>
+                  <p>{a.whenLabel} · {a.customerName ?? 'Cliente'} · {a.customerPhone ?? 'telefone não informado'}</p>
+                  {!a.startsAt && <p className="missing-data">Data não informada no registro migrado — remarque para confirmar.</p>}
                 </div>
                 <div className="agenda-controls">
                   <label>Remarcar para
@@ -505,7 +539,7 @@ export default function App() {
                 <h3>Responder como equipe</h3>
                 <span className={`chip chip-${active.status}`}>{STATUS_LABEL[active.status]}</span>
               </div>
-              <p className="meta">{contactLabel(active)} · última atividade {waitLabel(active.updatedAt)}</p>
+              <p className="meta">{contactWithPhone(active)} · última atividade {waitLabel(active.updatedAt)}</p>
               <div className="thread-preview" aria-label="Últimas mensagens da conversa selecionada">
                 {active.messages.slice(-6).map((m) => (
                   <p key={m.id} className={`preview ${m.role}`}>
@@ -539,7 +573,7 @@ export default function App() {
               ...prev, kb,
               audit: appendAudit(prev, [auditEvent('equipe', 'base_atualizada', 'Base de conhecimento atualizada e validada.')]),
             }));
-            setNotice('Base salva neste aparelho.');
+            showNotice('Base salva neste aparelho.');
           }} />
 
           <section aria-labelledby="metricas-h" className="panel-card">
@@ -693,8 +727,8 @@ function KbEditor({ kb, onSave }: { kb: KnowledgeBase; onSave: (kb: KnowledgeBas
 
       <label>Política de agendamento<textarea rows={2} value={draft.bookingPolicy} onChange={(e) => patch({ bookingPolicy: e.target.value })} /></label>
       <label>Política de cancelamento<textarea rows={2} value={draft.cancellationPolicy} onChange={(e) => patch({ cancellationPolicy: e.target.value })} /></label>
-      <div className="row sticky-save">
-        <button type="button" className="primary" disabled={!dirty} onClick={save}>Salvar base</button>
+      <div className={`row save-bar ${dirty ? 'sticky-save dirty' : 'save-clean'}`}>
+        <button type="button" className="primary" disabled={!dirty} aria-disabled={!dirty} onClick={save}>Salvar base</button>
         <button type="button" className="ghost" disabled={!dirty} onClick={() => {
           setDraft(structuredClone(kb));
           setPriceText(Object.fromEntries(kb.services.map((s) => [s.id, s.priceBRL.toFixed(2).replace('.', ',')])));

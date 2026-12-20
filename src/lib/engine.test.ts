@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { extractContact, respond } from './engine.ts';
-import { DEMO_KB, parseBRL, validateKnowledgeBase } from './knowledge.ts';
+import { DEMO_KB, formatBRL, parseBRL, validateKnowledgeBase } from './knowledge.ts';
 import { computeMetrics } from './metrics.ts';
 import type { Appointment } from './types.ts';
 
@@ -51,7 +51,7 @@ test('conflito e fora do expediente não criam ação e sugerem livres', () => {
 });
 test('agendamento incompleto sugere horários livres', () => {
   const r = respond('Tem horário livre para corte?', DEMO_KB, ctx);
-  assert.equal(r.pendingAction, undefined); assert.match(r.reply, /Próximos horários livres/);
+  assert.equal(r.pendingAction, undefined); assert.match(r.reply, /Horários livres/); assert.match(r.reply, /1[4-9]:\d\d/);
 });
 test('contato é extraído e reconhecido', () => {
   assert.deepEqual(extractContact('Meu nome é Ana Souza, telefone 11 99999-0000'),
@@ -78,6 +78,11 @@ test('pedido de humano e desconhecido pausam com transferência alta', () => {
   const r = respond('Vocês vendem bicicleta?', DEMO_KB, ctx);
   assert.equal(r.handoff, true); assert.match(r.reply, /pausado/);
 });
+test('preço BRL sem espaço após R$ (não quebra no mobile)', () => {
+  assert.equal(formatBRL(45), 'R$45,00');
+  assert.equal(formatBRL(1234.56), 'R$1.234,56');
+  assert.doesNotMatch(respond('Quanto custa o corte?', DEMO_KB, ctx).reply, /R\$\s/);
+});
 test('preço BRL e validação da base', () => {
   assert.equal(parseBRL('R$ 1.234,56'), 1234.56);
   assert.equal(parseBRL('45,90'), 45.9);
@@ -97,4 +102,23 @@ test('métricas resumem operação', () => {
   });
   assert.equal(metrics.pending, 1); assert.equal(metrics.avgConfidence, .9);
   assert.equal(metrics.intentCounts[0].intent, 'saudacao');
+});
+
+test('métricas: fila humana consistente e assumir não conta como aprovação', () => {
+  const base = {
+    version: 2 as const, kb: DEMO_KB, activeConversationId: 'c1', appointments: [], audit: [],
+    conversations: [
+      { id: 'c1', customerLabel: 'Ana', status: 'com_humano' as const, createdAt: '', updatedAt: '', messages: [] },
+      { id: 'c2', customerLabel: 'Bia', status: 'aguardando_humano' as const, createdAt: '', updatedAt: '', messages: [] },
+    ],
+    actions: [
+      { id: 't1', conversationId: 'c1', kind: 'transferencia' as const, status: 'pendente' as const, priority: 'alta' as const, summary: '', originalMessage: '', createdAt: '' },
+      { id: 't2', conversationId: 'c2', kind: 'transferencia' as const, status: 'assumida' as const, priority: 'alta' as const, summary: '', originalMessage: '', createdAt: '' },
+      { id: 'a1', conversationId: 'c1', kind: 'agendamento' as const, status: 'aprovada' as const, priority: 'media' as const, summary: '', originalMessage: '', createdAt: '' },
+    ],
+  };
+  const m = computeMetrics(base);
+  assert.equal(m.waitingHuman, 2); // pendente mesmo com status divergente + aguardando sem ação
+  assert.equal(m.approvedActions, 1); // só agendamento; transferência assumida fora
+  assert.equal(m.rejectedActions, 0);
 });

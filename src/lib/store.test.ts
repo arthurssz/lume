@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clearState, exportState, LEGACY_STORAGE_KEY, loadState, parseState, saveState, seedState, STORAGE_KEY } from './store.ts';
+import { clearState, exportState, LEGACY_STORAGE_KEY, loadState, parseLegacyWhen, parseState, saveState, seedState, STORAGE_KEY } from './store.ts';
 
 function memoryStorage() {
   const map = new Map<string, string>();
@@ -51,7 +51,7 @@ test('migração v1 preserva conversa, ação, agendamento e edições da base',
   assert.ok(migrated); assert.equal(migrated.version, 2);
   assert.equal(migrated.conversations[0].messages[0].text, 'Oi');
   assert.equal(migrated.actions[0].priority, 'media');
-  assert.equal(migrated.actions[0].originalMessage, 'Corte amanhã às 14:00');
+  assert.equal(migrated.actions[0].originalMessage, 'Oi');
   assert.equal(migrated.appointments[0].status, 'confirmado');
   assert.equal(migrated.kb.services[0].priceBRL, 50);
   assert.equal(migrated.kb.businessName, 'Barbearia Lume');
@@ -79,4 +79,38 @@ test('corrompido/inválido volta ao seed; exportar e apagar', () => {
   clearState(storage);
   assert.equal(storage.getItem(STORAGE_KEY), null);
   assert.equal(storage.getItem(LEGACY_STORAGE_KEY), null);
+});
+
+test('migração reconstrói data/telefone do agendamento e não duplica resumo', () => {
+  const legacy = structuredClone(legacyV1) as typeof legacyV1 & { audit?: unknown[] };
+  legacy.conversations[0].messages = [
+    { id: 'm1', role: 'cliente', text: 'Meu nome é Ana Souza, telefone 11 99999-0000', at: '2026-12-20T12:00:00.000Z' },
+    { id: 'm2', role: 'cliente', text: 'Vocês fazem coloração?', at: '2026-12-20T12:01:00.000Z' },
+  ] as never;
+  legacy.actions = [{
+    id: 'a2', conversationId: 'c1', kind: 'transferencia', status: 'aprovada',
+    summary: 'Cliente pediu algo fora da base de conhecimento.',
+    createdAt: '2026-12-20T12:01:00.000Z',
+  }] as never;
+  legacy.audit = [{
+    id: 'e1', at: '2026-12-20T12:02:00.000Z', actor: 'equipe', type: 'acao_aprovada',
+    summary: 'Agendamento aprovada: Corte · sábado às 10:00', conversationId: 'c1',
+  }];
+  const migrated = parseState(JSON.stringify(legacy));
+  assert.ok(migrated);
+  const appt = migrated.appointments[0];
+  assert.equal(appt.serviceId, 'corte');
+  assert.ok(appt.startsAt && appt.endsAt, 'data concreta reconstruída');
+  assert.equal(new Date(appt.startsAt!).getDay(), 6);
+  assert.equal(new Date(appt.startsAt!).getHours(), 10);
+  assert.match(appt.whenLabel, /26\/12/);
+  assert.equal(appt.customerName, 'Ana Souza');
+  assert.equal(appt.customerPhone, '11 99999-0000');
+  const transfer = migrated.actions[0];
+  assert.equal(transfer.status, 'assumida'); // assumir não é aprovar
+  assert.equal(transfer.originalMessage, 'Vocês fazem coloração?');
+  assert.notEqual(transfer.originalMessage, transfer.summary);
+  assert.match(migrated.audit.find((e) => e.id === 'e1')!.summary, /^Agendamento aprovado:/);
+  assert.equal(parseLegacyWhen('amanhã às 14:00', '2026-12-20T12:00:00.000Z')?.slice(0, 10), '2026-12-21');
+  assert.equal(parseLegacyWhen('quando der', '2026-12-20T12:00:00.000Z'), undefined);
 });

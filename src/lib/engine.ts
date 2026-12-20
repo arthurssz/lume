@@ -1,5 +1,5 @@
 import { formatBRL, formatHours } from './knowledge.ts';
-import { checkSlot, findAvailableSlots, formatDateTime, formatTime } from './schedule.ts';
+import { checkSlot, findAvailableSlots, formatDateTime, formatTime, suggestedSlots } from './schedule.ts';
 import type { Appointment, EngineContext, EngineResult, Intent, KnowledgeBase, Service } from './types.ts';
 
 /**
@@ -189,8 +189,9 @@ export function respond(rawText: string, kb: KnowledgeBase, ctx: EngineContext =
         const missing = [!service && 'qual serviço', !when.hasDay && 'qual dia', !when.hasTime && 'qual horário'].filter(Boolean).join(', ');
         let extra = '';
         if (service) {
-          const slots = findAvailableSlots(kb, service, appointments, now, now, 4);
-          if (slots.length) extra = `\nPróximos horários livres para ${service.name}: ${slots.map(formatDateTime).join(' · ')}.`;
+          const from = when.date ?? now;
+          const slots = suggestedSlots(kb, service, appointments, from, now, 6);
+          if (slots.length) extra = `\nHorários livres para ${service.name} (manhã, tarde e noite): ${slots.map(formatDateTime).join(' · ')}.`;
         }
         return {
           reply: `Posso registrar o pedido. Ainda preciso saber: ${missing}. Serviços: ${kb.services.map((s) => s.name).join(', ')}.${extra}\nExemplo: “quero agendar corte amanhã às 14h”.`,

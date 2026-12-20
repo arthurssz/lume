@@ -41,7 +41,7 @@ try {
   const asset = index.match(/src="([^"]+\.js)"/)?.[1];
   if (!asset) throw new Error('bundle JS não encontrado no index');
   const js = await (await fetch(base + asset)).text();
-  for (const marker of ['Pendências', 'Responder como equipe', 'Base de conhecimento', 'Auditoria', 'Agente pausado']) {
+  for (const marker of ['Pendências', 'Responder como equipe', 'Base de conhecimento', 'Auditoria', 'Agente pausado', 'telefone não informado', 'Ver todos os']) {
     if (!js.includes(marker)) throw new Error('bundle sem marcador da Etapa 2: ' + marker);
   }
   console.log('e2e-smoke OK — shell, PWA e marcadores da Etapa 2 respondem.');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEMO_KB } from './knowledge.ts';
-import { checkSlot, findAvailableSlots, slotsForDay } from './schedule.ts';
+import { checkSlot, findAvailableSlots, representativeSlots, slotsForDay, suggestedSlots } from './schedule.ts';
 import type { Appointment } from './types.ts';
 
 const corte = DEMO_KB.services[0];
@@ -32,4 +32,14 @@ test('próximos livres pulam conflito e domingo', () => {
   assert.ok(slots.every((d) => d.getHours() !== 14 || d.getMinutes() >= 40));
   assert.equal(slotsForDay(DEMO_KB, corte, [], new Date(2026, 11, 27), now).length, 0);
   assert.ok(slotsForDay(DEMO_KB, corte, [], new Date(2026, 11, 24), now).length > 10);
+});
+
+test('horários livres representam o dia inteiro, não só a manhã', () => {
+  const all = slotsForDay(DEMO_KB, corte, [], new Date(2026, 11, 24), now);
+  const sample = representativeSlots(all, 6);
+  assert.equal(sample.length, 6);
+  assert.ok(sample.some((d) => d.getHours() >= 14), 'precisa ter tarde');
+  assert.ok(sample.some((d) => d.getHours() >= 17), 'precisa ter fim de tarde/noite');
+  const suggested = suggestedSlots(DEMO_KB, corte, [], new Date(2026, 11, 24), now, 6);
+  assert.ok(suggested.some((d) => d.getHours() >= 14));
 });

@@ -1,5 +1,7 @@
+import { extractContact } from './engine.ts';
 import { DEMO_KB, defaultHours, validateKnowledgeBase } from './knowledge.ts';
-import type { AuditEvent, Conversation, KnowledgeBase, LumeState, PendingAction } from './types.ts';
+import { addMinutes, formatDateTime } from './schedule.ts';
+import type { Appointment, AuditEvent, Conversation, KnowledgeBase, LumeState, PendingAction } from './types.ts';
 
 export const STORAGE_KEY = 'lume:v2';
 export const LEGACY_STORAGE_KEY = 'lume:v1';
@@ -119,11 +121,16 @@ function sanitizeConversations(raw: unknown): Conversation[] | null {
       confidence: typeof m.confidence === 'number' ? m.confidence : undefined,
       source: typeof m.source === 'string' ? m.source : undefined,
     }));
+    const fromMessages = messages.filter((m) => m.role === 'cliente')
+      .reduce<{ customerName?: string; customerPhone?: string }>((acc, m) => {
+        const found = extractContact(m.text);
+        return { customerName: acc.customerName ?? found.customerName, customerPhone: acc.customerPhone ?? found.customerPhone };
+      }, {});
     out.push({
       id: c.id,
       customerLabel: str(c.customerLabel, 'Cliente').replace(/cliente demo/i, 'Cliente'),
-      customerName: typeof c.customerName === 'string' ? c.customerName : undefined,
-      customerPhone: typeof c.customerPhone === 'string' ? c.customerPhone : undefined,
+      customerName: typeof c.customerName === 'string' ? c.customerName : fromMessages.customerName,
+      customerPhone: typeof c.customerPhone === 'string' ? c.customerPhone : fromMessages.customerPhone,
       status: (['com_lume', 'aguardando_humano', 'com_humano'].includes(str(c.status)) ? c.status : 'com_lume') as Conversation['status'],
       messages, createdAt: str(c.createdAt, str(c.updatedAt, now())), updatedAt: str(c.updatedAt, now()),
     });
@@ -131,23 +138,87 @@ function sanitizeConversations(raw: unknown): Conversation[] | null {
   return out;
 }
 
-function sanitizeActions(raw: unknown, conversations: Conversation[]): PendingAction[] {
+
+const WEEKDAY_NAMES: Record<string, number> = {
+  domingo: 0, segunda: 1, terca: 2, quarta: 3, quinta: 4, sexta: 5, sabado: 6,
+};
+const unaccent = (text: string) => text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+
+/**
+ * Etapa 1 guardava só o rótulo ("sábado às 10:00", "amanhã às 14:00").
+ * Reconstrói a data concreta a partir da criação; sem chute se não der.
+ */
+export function parseLegacyWhen(label: string | undefined, createdAt: string): string | undefined {
+  if (!label) return undefined;
+  const text = unaccent(label);
+  const time = text.match(/\b([01]?\d|2[0-3])(?::([0-5]\d)|h([0-5]\d)?)\b/);
+  if (!time) return undefined;
+  const base = new Date(createdAt);
+  const anchor = Number.isNaN(base.getTime()) ? new Date() : base;
+  const date = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate(),
+    Number(time[1]), Number(time[2] ?? time[3] ?? 0), 0, 0);
+  const explicit = text.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  if (explicit) {
+    const year = explicit[3] ? Number(explicit[3].length === 2 ? `20${explicit[3]}` : explicit[3]) : anchor.getFullYear();
+    date.setFullYear(year, Number(explicit[2]) - 1, Number(explicit[1]));
+    if (!explicit[3] && date < anchor) date.setFullYear(year + 1);
+  } else if (/\bamanha\b/.test(text)) {
+    date.setDate(date.getDate() + 1);
+  } else if (/\bhoje\b/.test(text)) {
+    // mesmo dia do registro
+  } else {
+    const name = Object.keys(WEEKDAY_NAMES).find((d) => new RegExp(`\\b${d}\\b`).test(text));
+    if (!name) return undefined;
+    let diff = (WEEKDAY_NAMES[name] - anchor.getDay() + 7) % 7;
+    if (diff === 0 && date <= anchor) diff = 7;
+    date.setDate(date.getDate() + diff);
+  }
+  return date.toISOString();
+}
+
+function normalizeAuditSummary(summary: string): string {
+  return summary
+    .replace(/^Agendamento aprovada:/, 'Agendamento aprovado:')
+    .replace(/^Agendamento recusada:/, 'Agendamento recusado:')
+    .replace(/^Cancelamento aprovada:/, 'Cancelamento aprovado:')
+    .replace(/^Cancelamento recusada:/, 'Cancelamento recusado:')
+    .replace(/^Transferência humana aprovada:/, 'Transferência humana assumida:')
+    .replace(/^Transferência humana recusada:/, 'Transferência humana devolvida ao Lume:');
+}
+
+function sanitizeActions(raw: unknown, conversations: Conversation[], kb: KnowledgeBase): PendingAction[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter(isRecord).filter((a) => typeof a.id === 'string').map((a) => {
     const conv = conversations.find((c) => c.id === a.conversationId);
     const kind = (['agendamento', 'cancelamento', 'remarcacao', 'transferencia'].includes(str(a.kind)) ? a.kind : 'transferencia') as PendingAction['kind'];
+    const createdAt = str(a.createdAt, now());
+    const summary = str(a.summary, 'Ação migrada');
+    const lastCustomer = [...(conv?.messages ?? [])].reverse().find((m) => m.role === 'cliente')?.text;
+    let originalMessage = str(a.originalMessage);
+    // Cartão antigo repetia resumo = mensagem; usa a fala real ou omite.
+    if (!originalMessage || originalMessage === summary) {
+      originalMessage = lastCustomer && lastCustomer !== summary ? lastCustomer : '';
+    }
+    const rawStatus = str(a.status);
+    const status = (kind === 'transferencia' && rawStatus === 'aprovada' ? 'assumida'
+      : kind === 'transferencia' && rawStatus === 'recusada' ? 'devolvida'
+      : ['pendente', 'aprovada', 'recusada', 'assumida', 'devolvida'].includes(rawStatus) ? rawStatus : 'pendente') as PendingAction['status'];
+    const service = kb.services.find((sv) => sv.id === a.serviceId)
+      ?? kb.services.find((sv) => unaccent(summary).includes(unaccent(sv.name)));
+    const whenLabel = typeof a.whenLabel === 'string' ? a.whenLabel : undefined;
+    const startsAt = typeof a.startsAt === 'string' ? a.startsAt
+      : parseLegacyWhen(whenLabel ?? summary, createdAt);
     return {
-      id: str(a.id), conversationId: str(a.conversationId), kind,
-      status: (['pendente', 'aprovada', 'recusada'].includes(str(a.status)) ? a.status : 'pendente') as PendingAction['status'],
+      id: str(a.id), conversationId: str(a.conversationId), kind, status,
       priority: (['alta', 'media', 'baixa'].includes(str(a.priority)) ? a.priority : kind === 'agendamento' ? 'media' : 'alta') as PendingAction['priority'],
-      summary: str(a.summary, 'Ação migrada'), originalMessage: str(a.originalMessage, str(a.summary)),
-      serviceId: typeof a.serviceId === 'string' ? a.serviceId : undefined,
+      summary, originalMessage,
+      serviceId: service?.id,
       appointmentId: typeof a.appointmentId === 'string' ? a.appointmentId : undefined,
-      startsAt: typeof a.startsAt === 'string' ? a.startsAt : undefined,
-      whenLabel: typeof a.whenLabel === 'string' ? a.whenLabel : undefined,
+      startsAt,
+      whenLabel: startsAt ? formatDateTime(new Date(startsAt)) : whenLabel,
       customerName: typeof a.customerName === 'string' ? a.customerName : conv?.customerName,
       customerPhone: typeof a.customerPhone === 'string' ? a.customerPhone : conv?.customerPhone,
-      createdAt: str(a.createdAt, now()), decidedAt: typeof a.decidedAt === 'string' ? a.decidedAt : undefined,
+      createdAt, decidedAt: typeof a.decidedAt === 'string' ? a.decidedAt : undefined,
     };
   });
 }
@@ -164,23 +235,35 @@ export function parseState(raw: string | null): LumeState | null {
     const kb = sanitizeKb(data.kb);
     const conversations = sanitizeConversations(data.conversations);
     if (!kb || !conversations || !Array.isArray(data.actions) || !Array.isArray(data.appointments)) return null;
-    const appointments = data.appointments.filter(isRecord).filter((a) => typeof a.id === 'string').map((a) => ({
-      id: str(a.id), conversationId: str(a.conversationId),
-      serviceId: typeof a.serviceId === 'string' ? a.serviceId : undefined,
-      serviceName: str(a.serviceName, 'Serviço'),
-      startsAt: typeof a.startsAt === 'string' ? a.startsAt : undefined,
-      endsAt: typeof a.endsAt === 'string' ? a.endsAt : undefined,
-      whenLabel: str(a.whenLabel, 'Horário a confirmar'),
-      status: (a.status === 'cancelado' ? 'cancelado' : 'confirmado') as 'confirmado' | 'cancelado',
-      customerName: typeof a.customerName === 'string' ? a.customerName : undefined,
-      customerPhone: typeof a.customerPhone === 'string' ? a.customerPhone : undefined,
-      createdAt: str(a.createdAt, now()), updatedAt: str(a.updatedAt, str(a.createdAt, now())),
-    }));
+    const actions = sanitizeActions(data.actions, conversations, kb);
+    const appointments: Appointment[] = data.appointments.filter(isRecord).filter((a) => typeof a.id === 'string').map((a) => {
+      const conv = conversations.find((c) => c.id === a.conversationId);
+      const related = actions.find((x) => x.conversationId === a.conversationId && x.customerPhone);
+      const serviceName = str(a.serviceName, 'Serviço');
+      const service = kb.services.find((sv) => sv.id === a.serviceId)
+        ?? kb.services.find((sv) => unaccent(sv.name) === unaccent(serviceName));
+      const createdAt = str(a.createdAt, now());
+      const startsAt = typeof a.startsAt === 'string' ? a.startsAt
+        : parseLegacyWhen(str(a.whenLabel), createdAt);
+      const endsAt = typeof a.endsAt === 'string' ? a.endsAt
+        : startsAt && service ? addMinutes(new Date(startsAt), service.durationMin).toISOString() : undefined;
+      return {
+        id: str(a.id), conversationId: str(a.conversationId),
+        serviceId: service?.id, serviceName,
+        startsAt, endsAt,
+        whenLabel: startsAt ? formatDateTime(new Date(startsAt))
+          : `${str(a.whenLabel, 'Horário a confirmar')} · data não informada`,
+        status: (a.status === 'cancelado' ? 'cancelado' : 'confirmado') as 'confirmado' | 'cancelado',
+        customerName: typeof a.customerName === 'string' ? a.customerName : conv?.customerName ?? related?.customerName,
+        customerPhone: typeof a.customerPhone === 'string' ? a.customerPhone : conv?.customerPhone ?? related?.customerPhone,
+        createdAt, updatedAt: str(a.updatedAt, createdAt),
+      };
+    });
     const audit: AuditEvent[] = Array.isArray(data.audit)
       ? data.audit.filter(isRecord).filter((e) => typeof e.summary === 'string').map((e) => ({
           id: str(e.id, uid()), at: str(e.at, now()),
           actor: (['lume', 'equipe', 'cliente', 'sistema'].includes(str(e.actor)) ? e.actor : 'sistema') as AuditEvent['actor'],
-          type: str(e.type, 'evento'), summary: str(e.summary),
+          type: str(e.type, 'evento'), summary: normalizeAuditSummary(str(e.summary)),
           conversationId: typeof e.conversationId === 'string' ? e.conversationId : undefined,
         }))
       : [];
@@ -191,7 +274,7 @@ export function parseState(raw: string | null): LumeState | null {
       ? str(data.activeConversationId) : conversations[0].id;
     return {
       version: 2, kb, conversations, activeConversationId,
-      actions: sanitizeActions(data.actions, conversations), appointments, audit,
+      actions, appointments, audit,
     };
   } catch { return null; }
 }

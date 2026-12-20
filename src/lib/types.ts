@@ -4,7 +4,7 @@ export type Intent =
   | 'humano' | 'desconhecido';
 export type ConversationStatus = 'com_lume' | 'aguardando_humano' | 'com_humano';
 export type ActionKind = 'agendamento' | 'cancelamento' | 'remarcacao' | 'transferencia';
-export type ActionStatus = 'pendente' | 'aprovada' | 'recusada';
+export type ActionStatus = 'pendente' | 'aprovada' | 'recusada' | 'assumida' | 'devolvida';
 export type Priority = 'alta' | 'media' | 'baixa';
 export type AppointmentStatus = 'confirmado' | 'cancelado';
 export interface Service { id: string; name: string; priceBRL: number; durationMin: number; description: string; }
